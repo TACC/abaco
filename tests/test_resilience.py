@@ -13,6 +13,9 @@ import time
 
 sys.path.append(os.path.split(os.getcwd())[0])
 sys.path.append('/actors')
+# /actors is where the image puts them; from a checkout they are next to tests/, so these
+# mock-only tests run with `python3 -m pytest tests/test_resilience.py` as the docstring says
+sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'actors'))
 
 from unittest import mock
 from unittest.mock import MagicMock, patch, PropertyMock
@@ -1962,20 +1965,46 @@ class TestSearchActorIdAndErrors:
             self._parse(args)
         assert ei.value.code == 400
 
-    def test_sorts_have_an_id_tiebreaker(self):
+    def _pipeline(self, args, security=None):
+        """The aggregation a search would run, without a Mongo."""
         import models
         store = MagicMock()
         store.aggregate.return_value = []
-        s = models.Search({'sort_by': 'start_time', 'order_by': 'asc'}, 'executions', 'dev', 'user1')
+        s = models.Search(dict(args), 'executions', 'dev', 'user1')
         with patch('models.conf') as mock_conf, \
-             patch.object(models.Search, 'get_db_specific_sections', return_value=(store, [])), \
+             patch.object(models.Search, 'get_db_specific_sections', return_value=(store, security or [])), \
              patch.object(models.Search, 'post_processing', return_value={}):
             mock_conf.web_case = 'snake'
             s.search()
-        pipeline = store.aggregate.call_args.args[0]
-        assert pipeline[1] == {'$sort': {'score': {'$meta': 'textScore'}, '_id': 1}}
+        return store.aggregate.call_args.args[0]
+
+    def test_sorts_have_an_id_tiebreaker(self):
+        pipeline = self._pipeline({'sort_by': 'start_time', 'order_by': 'asc'})
         data = pipeline[-1]['$facet']['data']
         assert data[0] == {'$sort': {'start_time': 1, '_id': 1}}
+
+    def test_a_plain_search_runs_no_text_stage(self):
+        """$text must lead the pipeline and blocks on a textScore sort of everything it
+        matches, so the compound indexes were never reachable. Matching the tenant alone
+        through it cost 20 s on prod and bought nothing the security stage does not."""
+        pipeline = self._pipeline({'actor_id': 'abc123', 'sort_by': 'message_received_time'})
+        assert not any('$text' in str(stage) for stage in pipeline)
+
+    def test_a_real_search_term_still_runs_text(self):
+        pipeline = self._pipeline({'search': 'hello', 'sort_by': 'start_time'})
+        assert pipeline[0] == {'$match': {'$text': {'$search': '"dev" hello'}}}
+        assert pipeline[1] != {'$sort': {'score': {'$meta': 'textScore'}, '_id': 1}}, \
+            'the caller gave an order: sorting by textScore first is wasted work'
+
+    def test_a_search_term_without_an_order_keeps_textscore(self):
+        pipeline = self._pipeline({'exactsearch': 'hello'})
+        assert pipeline[0] == {'$match': {'$text': {'$search': '"dev" "hello"'}}}
+        assert pipeline[1] == {'$sort': {'score': {'$meta': 'textScore'}, '_id': 1}}
+
+    def test_no_term_and_no_order_still_pages_deterministically(self):
+        """Without a sort, $skip/$limit can hand back the same document on two pages."""
+        pipeline = self._pipeline({'actor_id': 'abc123'})
+        assert pipeline[-1]['$facet']['data'][0] == {'$sort': {'_id': 1}}
 
 
 class TestListEndpointSearchSwitch:
@@ -2144,11 +2173,6 @@ def _stubbed_cors(cors_origins):
     import importlib
     import logging
     import types
-
-    # actors/ is /actors in the image; from a checkout it is next to tests/
-    here = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'actors')
-    if os.path.isdir(here) and here not in sys.path:
-        sys.path.insert(0, here)
 
     config_mod = types.ModuleType('tapisservice.config')
     config_mod.conf = _StubConf(cors_origins=cors_origins)

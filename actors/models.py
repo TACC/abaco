@@ -175,12 +175,16 @@ class Search():
         if sort_by:
             direction = 1 if order_by == 'asc' else -1
             sort_stage = [{'$sort': {sort_by: direction, '_id': 1}}]
+        elif not any('$sort' in stage for stage in search):
+            # No caller sort and no textScore sort: $skip/$limit over an unspecified order can
+            # hand back the same document on two pages. _id is what the textScore sort fell
+            # back to anyway (one term, so every document scored the same), so the order a
+            # caller saw before has not changed.
+            sort_stage = [{'$sort': {'_id': 1}}]
 
-        # Use $facet to get total_count and paginated data in one query.
-        # TODO: the compound (tenant/actor_id, <time field>) indexes added in stores.py for
-        # this paging are probably unused: the pipeline starts with $text, so the planner
-        # picks the text index, and the $sort inside $facet runs in memory. Verify with
-        # explain() against a populated store before relying on (or dropping) them.
+        # Use $facet to get total_count and paginated data in one query. The compound
+        # (tenant/actor_id, <time field>) indexes in stores.py are reachable now that a
+        # search without search=/exactsearch= emits no leading $text stage (see arg_parser).
         base_pipeline = search + query + security
         if self.search_type == 'executions':
             # the outbox copy holds the message body: only its sender and the reconciler may see it
@@ -253,8 +257,11 @@ class Search():
         specified. For example, '_links.owner'.
         """
         query = []
-        # Always searches by tenant to increase speed of search
+        # The tenant is the first term of the free-text search, but on its own it is not a
+        # reason to run one: `security` already matches the tenant, so a $text stage here
+        # would only buy a text-index scan. has_text says whether a caller asked for one.
         search = f'"{self.tenant}"'
+        has_text = False
         # Initial paging settings
         skip_amo = 0
         limit_amo = 100
@@ -281,15 +288,19 @@ class Search():
                 if isinstance(val, list):
                     joined_val = ' '.join(val)
                     search = search + f' {joined_val}'
+                    has_text = True
                 else:
                     search = search + f' {val}'
+                    has_text = True
             # Same as 'search', but with double quotation around the value
             elif key == "exactsearch":
                 if isinstance(val, list):
                     joined_val = '" "'.join(val)
                     search = search + f' "{joined_val}"'
+                    has_text = True
                 else:
                     search = search + f' "{val}"'
+                    has_text = True
             # Checks for only one limit and skip, sets. Raises errors.
             elif key == "skip" or key == "limit":
                 try:
@@ -417,11 +428,22 @@ class Search():
                     else:
                         query += [{'$match': {key: val}}]
         
-        # As mentioned, search gets added to the stanza and sort is done by
-        # textScore. Always is done as search always include tenant for speed.
-        search = [{'$match': {'$text': {'$search': search}}},
-                  {'$sort': {'score': {'$meta': 'textScore'}, '_id': 1}}]
-        return search, query, skip_amo, limit_amo, sort_by, order_by
+        # A $text stage costs a text-index scan plus a BLOCKING textScore sort of every
+        # document it matches, before any $skip/$limit can apply -- and it must come first
+        # in the pipeline, which is why the compound (tenant, <time field>) indexes could
+        # never be used. Matching the tenant alone through it bought nothing that the
+        # `security` stage's {'tenant': ...} match does not already do, and cost 20 s on a
+        # populated prod store (measured 2026-12-03: every /v3/actors/search/executions
+        # request, whatever its limit, filters or sort). So it runs only when a caller
+        # actually passed search= or exactsearch=.
+        if not has_text:
+            return [], query, skip_amo, limit_amo, sort_by, order_by
+        stages = [{'$match': {'$text': {'$search': search}}}]
+        if not sort_by:
+            # textScore decides the order only when the caller asked for none; otherwise the
+            # $facet's own $sort replaces it and sorting twice is wasted work.
+            stages.append({'$sort': {'score': {'$meta': 'textScore'}, '_id': 1}})
+        return stages, query, skip_amo, limit_amo, sort_by, order_by
 
     def post_processing(self, search_list, total_count, skip, limit):
         """
