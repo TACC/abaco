@@ -1,8 +1,8 @@
 from flask import Flask, render_template
-from flask_cors import CORS
 
 from tapisservice.tapisflask.utils import TapisApi
 
+from cors import add_cors
 from auth import authn_and_authz
 from controllers import AdminActorsResource, AdminWorkersResource, AdminExecutionsResource, \
     ActorPermissionsResource, AliasPermissionsResource, WorkersResource, WorkerResource, \
@@ -12,7 +12,7 @@ from dashboard import dashboard
 from api_errors import handle_error
 
 app = Flask(__name__)
-CORS(app)
+add_cors(app)
 api = TapisApi(app)
 
 # Authn/z

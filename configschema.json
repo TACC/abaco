@@ -51,6 +51,15 @@
       "type": "string",
       "description": "The password for the mongo instance if authentication is active."
     },
+    "cors_origins": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": [],
+      "description": "Origins Abaco answers with CORS headers of its own. Empty (the default) adds none: behind the site's nginx that proxy already sets Access-Control-Allow-Origin, and a second value makes every browser reject the response. Set this only where nothing in front of Abaco adds the header - [\"*\"] for any origin, or a list of specific ones."
+    },
     "admin_usernames": {
       "type": "array",
       "items": {

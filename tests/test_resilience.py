@@ -2130,6 +2130,96 @@ class TestGetQueueDepths:
 
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# R4b. cors -- Abaco adds no CORS headers unless a deployment asks for them
+# ---------------------------------------------------------------------------
+# Imported with tapisservice stubbed, like the worker tests above, so this runs
+# without a live stack:
+#     python3 -m pytest tests/test_resilience.py -k Cors -p no:cacheprovider
+
+
+@contextlib.contextmanager
+def _stubbed_cors(cors_origins):
+    """actors/cors.py with tapisservice stubbed and cors_origins set to `cors_origins`."""
+    import importlib
+    import logging
+    import types
+
+    # actors/ is /actors in the image; from a checkout it is next to tests/
+    here = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'actors')
+    if os.path.isdir(here) and here not in sys.path:
+        sys.path.insert(0, here)
+
+    config_mod = types.ModuleType('tapisservice.config')
+    config_mod.conf = _StubConf(cors_origins=cors_origins)
+    logs_mod = types.ModuleType('tapisservice.logs')
+    logs_mod.get_logger = logging.getLogger
+    with patch.dict(sys.modules, {'tapisservice.config': config_mod, 'tapisservice.logs': logs_mod}):
+        sys.modules.pop('cors', None)
+        yield importlib.import_module('cors')
+    sys.modules.pop('cors', None)
+
+
+class TestCorsOrigins:
+    """Abaco called CORS(app) unconditionally while the site's nginx also set
+    Access-Control-Allow-Origin, so a response carried the header twice and every
+    browser rejected it. Measured against tacc.tapis.io on 2026-12-03: a fetch of
+    /v3/actors from a page on another origin failed outright, while /v3/systems,
+    /v3/pods and /v3/jobs -- none of which set the header themselves -- succeeded.
+    The proxy owns the headers now unless cors_origins names someone."""
+
+    def test_parse_valid(self):
+        with _stubbed_cors(None) as cors:
+            assert cors.parse_cors_origins(None) == ()
+            assert cors.parse_cors_origins([]) == ()
+            assert cors.parse_cors_origins(['*']) == ('*',)
+            assert cors.parse_cors_origins([' http://localhost:3000 ', 'https://a.org']) == (
+                'http://localhost:3000', 'https://a.org')
+
+    @pytest.mark.parametrize('bad', ['*', 'http://x', {'origin': '*'}, [''], ['  '], [None], [7], [['*']]])
+    def test_parse_rejects_malformed(self, bad):
+        with _stubbed_cors(None) as cors:
+            with pytest.raises(ValueError):
+                cors.parse_cors_origins(bad)
+
+    @staticmethod
+    def _client(cors, origins):
+        import flask
+        app = flask.Flask('t')
+
+        @app.route('/ping')
+        def ping():
+            return 'ok'
+
+        cors.add_cors(app)
+        return app.test_client()
+
+    def test_no_config_adds_no_header(self):
+        """The deployed case: nginx in front sets the header, Abaco must not add a second."""
+        with _stubbed_cors(None) as cors:
+            rsp = self._client(cors, None).get('/ping', headers={'Origin': 'http://localhost:3000'})
+            assert 'Access-Control-Allow-Origin' not in rsp.headers
+
+    def test_empty_list_adds_no_header(self):
+        with _stubbed_cors([]) as cors:
+            rsp = self._client(cors, []).get('/ping', headers={'Origin': 'http://localhost:3000'})
+            assert 'Access-Control-Allow-Origin' not in rsp.headers
+
+    def test_configured_origin_gets_exactly_one_header(self):
+        """A deployment with nothing in front: one header, and only for the listed origin."""
+        with _stubbed_cors(['http://localhost:3000']) as cors:
+            client = self._client(cors, ['http://localhost:3000'])
+            rsp = client.get('/ping', headers={'Origin': 'http://localhost:3000'})
+            assert rsp.headers.get_all('Access-Control-Allow-Origin') == ['http://localhost:3000']
+            other = client.get('/ping', headers={'Origin': 'https://evil.example'})
+            assert 'Access-Control-Allow-Origin' not in other.headers
+
+    def test_bad_config_raises_at_startup(self):
+        with _stubbed_cors('http://localhost:3000') as cors:
+            with pytest.raises(ValueError):
+                cors.add_cors(None)
+
+
 # R5. auth -- admin_usernames is tenant-qualified and validated
 # ---------------------------------------------------------------------------
 
