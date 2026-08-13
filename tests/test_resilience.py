@@ -442,6 +442,30 @@ class _StubConf(dict):
 
 
 @contextlib.contextmanager
+def _stubbed_models():
+    """actors/models.py with everything that needs a live stack stubbed, for its pure helpers."""
+    import importlib
+    import logging
+    import types
+
+    config_mod = types.ModuleType('tapisservice.config')
+    config_mod.conf = _StubConf(web_case='snake', search_max_limit=1000)
+    logs_mod = types.ModuleType('tapisservice.logs')
+    logs_mod.get_logger = logging.getLogger
+    errors_mod = types.ModuleType('errors')
+    for name in ('DAOError', 'ResourceError', 'PermissionsException', 'WorkerException', 'ExecutionException'):
+        setattr(errors_mod, name, type(name, (Exception,), {}))
+    stubs = {'tapisservice.config': config_mod, 'tapisservice.logs': logs_mod, 'errors': errors_mod,
+             'tapisservice.tapisflask': MagicMock(), 'tapisservice.tapisflask.utils': MagicMock(),
+             'hashids': MagicMock(), 'parse': MagicMock(), 'channels': MagicMock(), 'stores': MagicMock(),
+             'codes': MagicMock(), 'globals': MagicMock(), 'encrypt_utils': MagicMock()}
+    with patch.dict(sys.modules, stubs):
+        sys.modules.pop('models', None)
+        yield importlib.import_module('models')
+    sys.modules.pop('models', None)
+
+
+@contextlib.contextmanager
 def _stubbed_worker_module(name):
     """Import actors/<name>.py with everything that needs a live stack stubbed. sys.modules is
     restored afterwards, so the stubs (and the module under test) never leak into other tests."""
@@ -2159,6 +2183,43 @@ class TestGetQueueDepths:
 
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# R2b. display_time -- the timestamps every response carries must be valid
+# ---------------------------------------------------------------------------
+
+
+class TestDisplayTime:
+    """`t.isoformat().replace('000', 'Z')` replaced EVERY '000', not the trailing one, so it
+    cut digits out of the middle of the fraction. Prod on 2026-12-03 returned an execution
+    whose start_time was "2026-11-16T16:57:20.76Z0" -- Invalid Date in any browser -- beside a
+    message_received_time and finish_time that happened to survive."""
+
+    @staticmethod
+    def _dt(micros):
+        import datetime as dt
+        return dt.datetime(2026, 11, 16, 16, 57, 20, micros)
+
+    @pytest.mark.parametrize('micros,want', [
+        (806000, '2026-11-16T16:57:20.806Z'),   # the case that used to work
+        (760000, '2026-11-16T16:57:20.760Z'),   # became ".76Z0", an invalid timestamp
+        (0,      '2026-11-16T16:57:20.000Z'),   # became ".ZZ"
+        (123456, '2026-11-16T16:57:20.123Z'),   # came back with no Z at all
+    ])
+    def test_every_fraction_gives_a_valid_utc_timestamp(self, micros, want):
+        with _stubbed_models() as models:
+            assert models.display_time(self._dt(micros)) == want
+
+    def test_an_aware_datetime_is_normalised_to_utc(self):
+        import datetime as dt
+        aware = self._dt(500000).replace(tzinfo=dt.timezone(dt.timedelta(hours=-6)))
+        with _stubbed_models() as models:
+            assert models.display_time(aware) == '2026-11-16T22:57:20.500Z'
+
+    def test_no_time_is_still_the_string_none(self):
+        with _stubbed_models() as models:
+            assert models.display_time(None) == 'None'
+
+
 # ---------------------------------------------------------------------------
 # R4b. cors -- Abaco adds no CORS headers unless a deployment asks for them
 # ---------------------------------------------------------------------------

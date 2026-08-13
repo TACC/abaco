@@ -97,11 +97,27 @@ def get_current_utc_time():
     return datetime.datetime.utcnow()
 
 def display_time(t):
-    """ Convert a string representation of a UTC timestamp to a display string."""
+    """ Convert a string representation of a UTC timestamp to a display string.
+
+    The old form was `t.isoformat().replace('000', 'Z')`, a blind string replace meant to turn
+    trailing microseconds into a Z. str.replace takes every match, not the last one, so it ate
+    digits in the middle of the fraction and left the rest behind:
+
+        .806000 -> .806Z    (what it was aiming for)
+        .760000 -> .76Z0    an invalid timestamp: new Date() in a browser returns Invalid Date
+        .000000 -> .ZZ
+        .123456 -> .123456  no Z at all
+
+    Seen in prod on 2026-12-03: an execution's start_time came back as
+    "2026-11-16T16:57:20.76Z0" while its message_received_time and finish_time were fine, so
+    anything reading start_time got nothing. isoformat's own timespec does this properly.
+    """
     if not t:
         return "None"
     try:
-        dt = t.isoformat().replace('000', 'Z')
+        if t.tzinfo is not None:
+            t = t.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        dt = t.isoformat(timespec='milliseconds') + 'Z'
     except AttributeError as e:
         logger.error(f"Did not receive datetime object. Received object of type {type(t)}. Object: {t}. Exception: {e}")
         raise errors.DAOError("Error retrieving time data.")
