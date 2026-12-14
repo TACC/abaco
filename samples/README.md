@@ -5,6 +5,11 @@ repository over time to contain actors representing many of the common tasks fac
 on Agave.
 
 
+### Abaco v3 (Python 3) ###
+For Abaco v3, use `abacosamples/py3_base_v3` (tapipy's `tapipy.actors` helpers) and
+`abacosamples/py3_func_v3` (runs a cloudpickled function) with a Python tag, e.g. `:py3.12`; see their
+READMEs. The rest of this page describes the older agavepy (Abaco v2) images.
+
 ### Base Image ###
 The `abacosamples/base-ubu` image provides the following convenience utilities for writing (Python2) actor functions:
   * `get_context()` - returns a Python dictionary with the following fields:

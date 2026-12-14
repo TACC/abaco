@@ -14,6 +14,11 @@ Mongo or the auth services misbehave. Also moves to Python 3.12 on tapis/flaskba
   pycryptodome replaces pycrypto, which does not build on Python 3.12; Flask-RESTful 0.3.6
   imported `collections.Mapping`, gone in Python 3.10.
 - Python 3.10+ fixes: `collections.abc.MutableMapping` in store.py, `logger.warning`.
+- **Actor base images:** `abacosamples/py3_base_v3` and `py3_func_v3` build on python:3.12-slim
+  with tapipy 26.4.0 and cloudpickle 3.1.3 from PyPI (were python 3.7 with a copied-in tapipy
+  0.3.2), 198 MB (was 904 MB). They ship as new tags, `py3.12` and `26Q4.0-py3.12`; `latest`
+  stays python 3.7, because cloudpickle only loads functions pickled on the same Python. The
+  test suite's function actor uses `py3_func_v3:py3.12`, matching its python 3.12 client.
 - The tapipy build-time timeout patch is gone: tapipy 26.4.0 honors `Tapis.timeout`, which
   the service client sets to (connect 5s, read 30s) by default; `service_client_timeout_s` in
   config.json (a number or a `[connect, read]` pair) overrides it.
