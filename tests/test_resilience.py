@@ -2506,7 +2506,7 @@ def _load_vendored_auth(conf_values=None):
     conf = types.SimpleNamespace(service_tenant_id='admin', service_name='abaco', python_framework_type='flask',
                                  get=lambda k, d=None: values.get(k, d))
     cfg = types.ModuleType('tapisservice.config'); cfg.conf = conf
-    ten = types.ModuleType('tapisservice.tenants'); ten.tenant_cache = MagicMock()
+    ten = types.ModuleType('tapisservice.tenants'); ten.tenant_cache = MagicMock(); ten.service_client_timeout = lambda: (5, 30)
     logs = types.ModuleType('tapisservice.logs'); logs.get_logger = logging.getLogger
     with patch.dict(sys.modules, {'tapisservice.config': cfg, 'tapisservice.tenants': ten, 'tapisservice.logs': logs}):
         spec = importlib.util.spec_from_file_location('vendored_auth_under_test', _VENDORED_AUTH)

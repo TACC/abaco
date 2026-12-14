@@ -1,5 +1,5 @@
 
-import collections
+import collections.abc
 from datetime import datetime, timedelta
 import json
 import os
@@ -32,7 +32,7 @@ class StoreMutexException(Exception):
     pass
 
 
-class AbstractStore(collections.MutableMapping):
+class AbstractStore(collections.abc.MutableMapping):
     """A persitent dictionary."""
 
     def __getitem__(self, key):

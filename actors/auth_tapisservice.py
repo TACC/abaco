@@ -28,7 +28,7 @@ SERVICE_TOKEN_REFRESH_MARGIN_S = int(os.environ.get('service_token_refresh_margi
 SERVICE_TOKEN_REFRESH_WAIT_S = 30
 
 from tapisservice import errors
-from tapisservice.tenants import tenant_cache
+from tapisservice.tenants import tenant_cache, service_client_timeout
 from tapisservice.config import conf
 from tapisservice.logs import get_logger
 logger = get_logger(__name__)
@@ -115,6 +115,11 @@ def get_service_tapis_client(tenant_id=None,
               tenants=tenants,
               plugins=["tapisservice"],
               is_tapis_service=True)
+    # bound every outbound call this client makes (tapipy >= 26.4.0 honors Tapis.timeout). The
+    # default is (connect 5s, read 30s); service_client_timeout_s in config.json, a number or a
+    # [connect, read] pair, overrides it. Without it a hung SK or tokens backend pins the calling
+    # thread -- a gunicorn worker -- indefinitely.
+    t.timeout = service_client_timeout()
     if generate_tokens:
         logger.debug("tapis service client constructed, now getting tokens.")
         if access_token_ttl:
@@ -759,7 +764,9 @@ def validate_token(token, tenant_cache=tenant_cache, expected_aud=[]):
                 try:
                     # reload_tenants() stores the fresh list; get_tenants() only RETURNED it,
                     # so the re-read below kept finding the stale key after a rotation.
-                    tenant_cache.reload_tenants()
+                    # raise_errors: a failed reload must reach the 503 below, not fall
+                    # through to a retry with the same stale key and a 401.
+                    tenant_cache.reload_tenants(raise_errors=True)
                     # update key reference in case the tenant key rotated.
                     token_tenant = tenant_cache.get_tenant_config(tenant_id=token_tenant_id)
                     if hasattr(token_tenant, 'public_key') and token_tenant.public_key:

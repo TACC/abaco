@@ -915,19 +915,19 @@ def execute_actor(actor_id,
         try:
             results_pending = len(results_ch._queue._queue)
         except Exception as e:
-            logger.warn(f"Could not read the results queue depth, leaving it to expire; Exception: {e}; "
+            logger.warning(f"Could not read the results queue depth, leaving it to expire; Exception: {e}; "
                         f"(worker {worker_id};{execution_id})")
             results_pending = None
         if results_pending == 0:
             try:
                 results_ch.delete()
             except Exception as e:
-                logger.warn(f"Got exception trying to delete the results_ch, swallowing it; Exception: {e}")
+                logger.warning(f"Got exception trying to delete the results_ch, swallowing it; Exception: {e}")
         else:
             try:
                 results_ch.close()
             except Exception as e:
-                logger.warn(f"Got exception trying to close the results_ch, swallowing it; Exception: {e}")
+                logger.warning(f"Got exception trying to close the results_ch, swallowing it; Exception: {e}")
     result['runtime'] = int(stop - start)
     logger.debug("right after removing fifo; about to return: {}; (worker {};{})".format(timeit.default_timer(),
                                                                                          worker_id, execution_id))

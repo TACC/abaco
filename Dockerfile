@@ -1,10 +1,12 @@
 # Core image for Abaco project - Includes files for testing.
 # Image: abaco/core-v3
 
-# inherit from the flaskbase image. Pinned: an untagged FROM re-resolved to whatever
-# `latest` was at build time, and this image overwrites tapisservice's auth.py and
-# patches tapipy, both of which are verified against specific versions (see below).
-FROM tapis/flaskbase:1.9.0
+# inherit from the flaskbase image (python 3.12, tapipy + tapisservice 26.4.0). Pinned: an
+# untagged FROM re-resolved to whatever `latest` was at build time, and this image overwrites
+# tapisservice's auth.py, which is verified against one tapisservice version (see below).
+# FLASKBASE_TAG=latest: a locally built flaskbase (tapipy-tapisservice: make build-flask-local)
+ARG FLASKBASE_TAG=26.4.0
+FROM tapis/flaskbase:${FLASKBASE_TAG}
 # set the name of the api, for use by some of the common modules.
 ENV TAPIS_API=actors-api
 ENV PYTHONPATH=.:*:actors:actors/*
@@ -49,19 +51,17 @@ COPY configschema.json /home/tapis/configschema.json
 COPY docs/specs/openapi_v3.yml /home/tapis/service/resources/openapi_v3.yml
 # actors code
 COPY actors /home/tapis/actors
-# patch tapisservice auth with the vendored copy (service-token self-healing, JWT fixes).
-# The vendored file derives from tapisservice 1.9.0 auth.py and has only been exercised
-# against the versions listed here; refuse to build on anything else so a requirements or
-# base-image bump cannot silently pair it with an incompatible tapisservice/tapipy.
+# patch tapisservice auth with the vendored copy. tapisservice 26.4.0 ships the service-token
+# self-healing ported from abaco, but not abaco's later fixes: basic auth for the service's own
+# token acquisition, the reentrancy guard on the refresh lock, cooldown before the lock and a 503
+# instead of sending an expired token, the TTL/4 refresh-margin cap, header redaction in errors,
+# and jwt_leeway_seconds validated at load. The vendored file is tapisservice 26.4.0 auth.py plus
+# those fixes; refuse to build on any other tapisservice so a base-image bump cannot silently pair
+# it with an incompatible one. Drop it once a tapisservice release carries the fixes.
+# No tapipy patch: tapipy 26.4.0 honors Tapis.timeout, which the service client sets.
 RUN TS_VER=$(python3 -c "import importlib.metadata as m; print(m.version('tapisservice'))") && \
-    case "$TS_VER" in 1.5.0|1.9.0) ;; *) echo "vendored auth_tapisservice.py is not verified against tapisservice $TS_VER" >&2; exit 1;; esac && \
+    case "$TS_VER" in 26.4.0) ;; *) echo "vendored auth_tapisservice.py is not verified against tapisservice $TS_VER" >&2; exit 1;; esac && \
     cp /home/tapis/actors/auth_tapisservice.py $(python3 -c "import tapisservice, os; print(os.path.dirname(tapisservice.__file__))")/auth.py
-# patch tapipy to send HTTP requests with a timeout (connect 5s, read 30s). tapipy sends with
-# no timeout at all, so a hung backend (SK, tokens) pins a request thread forever.
-RUN TAPIS_PY=$(python3 -c "import tapipy, os; print(os.path.join(os.path.dirname(tapipy.__file__), 'tapis.py'))") && \
-    sed -i 's/resp = self.requests_session.send(r, verify=self.verify)/resp = self.requests_session.send(r, verify=self.verify, timeout=(5, 30))/' $TAPIS_PY && \
-    sed -i 's/resp = self.tapis_client.requests_session.send(r, verify=self.tapis_client.verify)/resp = self.tapis_client.requests_session.send(r, verify=self.tapis_client.verify, timeout=(5, 30))/' $TAPIS_PY && \
-    test $(grep -c "timeout=(5, 30)" $TAPIS_PY) -eq 2
 # Some more permissions
 # folder_permissions.sh runs as root via sudo, so it must live OUTSIDE the tree the
 # tapis user owns: with the script under /home/tapis/actors, tapis could rewrite it

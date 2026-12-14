@@ -1,9 +1,22 @@
 # Change Log
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## 26Q4.0
 Resilience release: Abaco keeps working, or fails fast with a clear error, when RabbitMQ,
-Mongo or the auth services misbehave.
+Mongo or the auth services misbehave. Also moves to Python 3.12 on tapis/flaskbase 26.4.0.
+
+### Platform:
+- **Python 3.12:** the image builds on tapis/flaskbase 26.4.0 (was 1.9.0, Python 3.8), with
+  tapipy and tapisservice 26.4.0. `make build FLASKBASE_TAG=latest` builds on a locally
+  built flaskbase.
+- requirements.txt no longer pins tapipy/tapisservice (they were held at 1.5.0, below the
+  base image), PyJWT, cryptography, pycrypto or Flask-RESTful; all come from flaskbase.
+  pycryptodome replaces pycrypto, which does not build on Python 3.12; Flask-RESTful 0.3.6
+  imported `collections.Mapping`, gone in Python 3.10.
+- Python 3.10+ fixes: `collections.abc.MutableMapping` in store.py, `logger.warning`.
+- The tapipy build-time timeout patch is gone: tapipy 26.4.0 honors `Tapis.timeout`, which
+  the service client sets to (connect 5s, read 30s) by default; `service_client_timeout_s` in
+  config.json (a number or a `[connect, read]` pair) overrides it.
 
 ### New features:
 - **RabbitMQ client:** pika 1.3.2 replaces channelpy/rabbitpy, with heartbeats, publisher
@@ -36,9 +49,15 @@ Mongo or the auth services misbehave.
   RabbitMQ's dead-letter handling (which blocked new inboxes until a broker restart).
 - **Mongo:** client timeouts and one bounded pool per process (`mongo_max_pool_size`); 503 when
   unreachable, 504 on a slow query (were 500).
+- **CORS:** Abaco no longer adds its own `Access-Control-Allow-Origin` on top of the site
+  proxy's; the duplicate header made browsers reject every cross-origin response.
+- **Execution search** runs a `$text` stage only when `search=`/`exactsearch=` is given
+  (was 20 s per request on a large store, whatever the page size).
+- **Timestamps:** `display_time` no longer mangles fractions containing `000`
+  (`.760000` came back as `.76Z0`); every time is now `...sss` milliseconds + `Z`.
 - **Smaller:** events are acknowledged only after processing; daily metrics documents stay
   small; the autoscaler counts only ready messages; search rejects bad input with 400; sudo
-  helper hardened; flaskbase pinned to 1.9.0; reports.py no longer prints the Mongo password;
+  helper hardened; reports.py no longer prints the Mongo password;
   crashes fixed in permission checks, health and kubernetes_utils.
 
 ### Deploy notes:
@@ -54,8 +73,15 @@ Mongo or the auth services misbehave.
 - gunicorn runs with `--preload` and a 120 s graceful timeout, so recycled workers let
   in-flight requests (synchronous ones wait up to 90 s) finish.
 - The RabbitMQ management port is configurable (`rabbit_dash_port`, default 15672).
-- tapisservice's auth.py is vendored (actors/auth_tapisservice.py) and tapipy is patched with
-  HTTP timeouts at build time, until both fixes are released upstream.
+- CORS headers are off by default (`cors_origins: []`), for deployments behind a proxy that
+  sets them. Anything served without one (the compose stack's nginx.conf adds no CORS
+  headers) must set `cors_origins`, e.g. `["*"]`, or browsers can no longer call it.
+- tapisservice's auth.py is still vendored (actors/auth_tapisservice.py), now based on
+  tapisservice 26.4.0, and the build refuses any other tapisservice version. 26.4.0 ships
+  the service-token self-healing ported from abaco but not abaco's later fixes (basic auth for
+  the service's own token acquisition, the refresh-lock reentrancy guard, 503 instead of
+  sending an expired token, header redaction). The service-token knobs stay env vars
+  (`service_token_ttl`, `service_token_refresh_margin`, `service_token_refresh_cooldown`).
 
 ## 26Q2.0
 Bumping changelog

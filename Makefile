@@ -67,6 +67,9 @@ else
 export abaco_path := $(PWD)
 endif
 
+# make build FLASKBASE_TAG=latest -> build on a local tapis/flaskbase (default: Dockerfile's pin)
+FLASKBASE_TAG ?=
+
 ifdef in_jenkins
 unexport interactive
 else
@@ -154,7 +157,7 @@ build-docker: vars
 
 	@echo "  🌎 : Using backend: $(LCYAN)docker$(NC)"
 	@echo ""
-	docker build -t $(SERVICE_NAME)/core-v3:$$TAG ./
+	docker build $(if $(FLASKBASE_TAG),--build-arg FLASKBASE_TAG=$(FLASKBASE_TAG)) -t $(SERVICE_NAME)/core-v3:$$TAG ./
 	@echo ""
 	docker build -t $(SERVICE_NAME)/nginx:$$TAG images/nginx/.
 	@echo ""
@@ -166,7 +169,7 @@ build-minikube: vars
 
 	@echo "  🌎 : Using backend: $(LCYAN)minikube$(NC)"
 	@echo ""
-	minikube image build -t $(SERVICE_NAME)/core-v3:$$TAG ./
+	minikube image build $(if $(FLASKBASE_TAG),--build-opt=build-arg=FLASKBASE_TAG=$(FLASKBASE_TAG)) -t $(SERVICE_NAME)/core-v3:$$TAG ./
 	minikube image build -t $(SERVICE_NAME)/nginx:$$TAG images/nginx/.
 	@echo ""
 
