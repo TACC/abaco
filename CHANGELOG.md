@@ -78,6 +78,9 @@ Mongo or the auth services misbehave. Also moves to Python 3.12 on tapis/flaskba
 - gunicorn runs with `--preload` and a 120 s graceful timeout, so recycled workers let
   in-flight requests (synchronous ones wait up to 90 s) finish.
 - The RabbitMQ management port is configurable (`rabbit_dash_port`, default 15672).
+- **Compose nginx** is 1.31 (was 1.21) and gzips JSON and text answers over 1 KB (an execution
+  search page drops from 8 KB to 1.2 KB). Production nginx configs live outside this repo; copy
+  the `gzip` line from nginx.conf if the site proxy does not already compress.
 - CORS headers are off by default (`cors_origins: []`), for deployments behind a proxy that
   sets them. Anything served without one (the compose stack's nginx.conf adds no CORS
   headers) must set `cors_origins`, e.g. `["*"]`, or browsers can no longer call it.
