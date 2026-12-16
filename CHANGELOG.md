@@ -1,6 +1,96 @@
 # Change Log
 All notable changes to this project will be documented in this file.
 
+## 26Q4.0
+Resilience release: Abaco keeps working, or fails fast with a clear error, when RabbitMQ,
+Mongo or the auth services misbehave. Also moves to Python 3.12 on tapis/flaskbase 26.4.0.
+
+### Platform:
+- **Python 3.12:** the image builds on tapis/flaskbase 26.4.0 (was 1.9.0, Python 3.8), with
+  tapipy and tapisservice 26.4.0. `make build FLASKBASE_TAG=latest` builds on a locally
+  built flaskbase.
+- requirements.txt no longer pins tapipy/tapisservice (they were held at 1.5.0, below the
+  base image), PyJWT, cryptography, pycrypto or Flask-RESTful; all come from flaskbase.
+  pycryptodome replaces pycrypto, which does not build on Python 3.12; Flask-RESTful 0.3.6
+  imported `collections.Mapping`, gone in Python 3.10.
+- Python 3.10+ fixes: `collections.abc.MutableMapping` in store.py, `logger.warning`.
+- **Actor base images:** `abacosamples/py3_base_v3` and `py3_func_v3` build on python:3.12-slim
+  with tapipy 26.4.0 and cloudpickle 3.1.3 from PyPI (were python 3.7 with a copied-in tapipy
+  0.3.2), 198 MB (was 904 MB). They ship as new tags, `py3.12` and `26Q4.0-py3.12`; `latest`
+  stays python 3.7, because cloudpickle only loads functions pickled on the same Python. The
+  test suite's function actor uses `py3_func_v3:py3.12`, matching its python 3.12 client.
+- The tapipy build-time timeout patch is gone: tapipy 26.4.0 honors `Tapis.timeout`, which
+  the service client sets to (connect 5s, read 30s) by default; `service_client_timeout_s` in
+  config.json (a number or a `[connect, read]` pair) overrides it.
+
+### New features:
+- **RabbitMQ client:** pika 1.3.2 replaces channelpy/rabbitpy, with heartbeats, publisher
+  confirms and bounded reconnects (`rabbit_connect_deadline_s`, `rabbit_request_connect_deadline_s`).
+  A dead broker now answers 503, also mid-request (was a hang or 500).
+- **RabbitMQ 3.12** (was 3.6). Optional quorum queues (`rabbit_queue_type: quorum`) move a
+  message that keeps failing to the `abaco_dlq` dead-letter queue after `rabbit_delivery_limit`
+  (10) tries. The queue keeps at most 10,000 messages for 14 days; docs/rabbitmq.md shows how
+  to inspect, replay and purge it.
+- **Message outbox** (optional, `message_outbox`): health republishes messages RabbitMQ lost.
+  The stored copy has no x-nonce, is never returned by search, and is deleted once the
+  execution starts.
+- **Search** sorts and pages on the server (`sort_by`, `order_by`, `limit` up to
+  `search_max_limit`). Admins who send `X-Actors-Admin` can search the whole tenant.
+- **Service tokens** refresh early and recover on their own; startup waits up to 5 minutes
+  (`service_client_boot_timeout_s`) for the tenants and tokens services.
+- **Temporary admins:** `admin_usernames` (`"<tenant_id>:<username>"`), until SK roles work.
+
+### Bug fixes:
+- **Leaks:** broker connections (98 leaked, measured), orphaned worker queues, corrupt worker
+  records and zombie workers after a broker restart.
+- **No double runs:** executions longer than 30 minutes, messages the broker had already
+  accepted when a later step failed (the client retried), and in-flight executions after a
+  broker restart (unless the worker running it died) no longer run twice.
+- **Synchronous messages** answer within 90 s (`web_synch_message_timeout`); a failed
+  execution answers at once; results survive long executions.
+- **Workers** give a message back when Mongo or Tokens is down before the run, or when a stop
+  arrives before it starts; their control channel survives broker hiccups.
+- **Deleting an actor** works while RabbitMQ is down, and in quorum mode no longer crashes
+  RabbitMQ's dead-letter handling (which blocked new inboxes until a broker restart).
+- **Mongo:** client timeouts and one bounded pool per process (`mongo_max_pool_size`); 503 when
+  unreachable, 504 on a slow query (were 500).
+- **CORS:** Abaco no longer adds its own `Access-Control-Allow-Origin` on top of the site
+  proxy's; the duplicate header made browsers reject every cross-origin response.
+- **Execution search** runs a `$text` stage only when `search=`/`exactsearch=` is given
+  (was 20 s per request on a large store, whatever the page size).
+- **Timestamps:** `display_time` no longer mangles fractions containing `000`
+  (`.760000` came back as `.76Z0`); every time is now `...sss` milliseconds + `Z`.
+- **Smaller:** events are acknowledged only after processing; daily metrics documents stay
+  small; the autoscaler counts only ready messages; search rejects bad input with 400; sudo
+  helper hardened; reports.py no longer prints the Mongo password;
+  crashes fixed in permission checks, health and kubernetes_utils.
+
+### Deploy notes:
+- **Required:** run RabbitMQ with a raised `consumer_timeout` (compose: rabbitmq-abaco.conf;
+  kube: the erl arg in kube-template). Production manifests live outside this repo.
+- **Bad config now stops startup.** Every new key is in configschema.json with its default.
+  Watch for:
+  - `admin_usernames` entries must be `"<tenant_id>:<username>"`;
+  - `mongo_tls: true` still means client cert + private CA; plain TLS is the new value
+    `"tls-only"`; any other string fails;
+  - `rabbit_queue_type` must be `classic` (default) or `quorum`. Switching a live broker to
+    quorum: follow docs/rabbitmq.md.
+- gunicorn runs with `--preload` and a 120 s graceful timeout, so recycled workers let
+  in-flight requests (synchronous ones wait up to 90 s) finish.
+- The RabbitMQ management port is configurable (`rabbit_dash_port`, default 15672).
+- **Compose nginx** is 1.31 (was 1.21) and gzips JSON and text answers over 1 KB (an execution
+  search page drops from 8 KB to 1.2 KB). Production nginx configs live outside this repo; copy
+  the `gzip` line from nginx.conf if the site proxy does not already compress.
+- CORS headers are off by default (`cors_origins: []`), for deployments behind a proxy that
+  sets them. Anything served without one (the compose stack's nginx.conf adds no CORS
+  headers) must set `cors_origins`, e.g. `["*"]`, or browsers can no longer call it.
+- tapisservice's auth.py is still vendored (actors/auth_tapisservice.py), now based on
+  tapisservice 26.4.0, and the build refuses any other tapisservice version. 26.4.0 ships
+  the service-token self-healing ported from abaco but not abaco's later fixes (basic auth for
+  the service's own token acquisition, the refresh-lock reentrancy guard, 503 instead of
+  sending an expired token, header redaction). The service-token knobs stay env vars
+  (`service_token_ttl`, `service_token_refresh_margin`, `service_token_refresh_cooldown`).
+
 ## 26Q2.0
 Bumping changelog
 

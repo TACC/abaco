@@ -1,10 +1,10 @@
 
 from flask import Flask
-from flask_cors import CORS
 
-from tapisservice.tapisflask.utils import handle_error, TapisApi
+from tapisservice.tapisflask.utils import TapisApi
 
 
+from cors import add_cors
 from controllers import ActorResource, AliasesResource, AliasResource, AliasNoncesResource, AliasNonceResource, \
     ActorStateResource, ActorsResource, \
     ActorExecutionsResource, ActorExecutionResource, ActorExecutionResultsResource, \
@@ -13,8 +13,10 @@ from controllers import ActorResource, AliasesResource, AliasResource, AliasNonc
 from auth import authn_and_authz
 from errors import errors
 
+from api_errors import handle_error
+
 app = Flask(__name__)
-CORS(app)
+add_cors(app)
 api = TapisApi(app, errors=errors)
 
 # Authn/z

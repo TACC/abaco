@@ -97,11 +97,27 @@ def get_current_utc_time():
     return datetime.datetime.utcnow()
 
 def display_time(t):
-    """ Convert a string representation of a UTC timestamp to a display string."""
+    """ Convert a string representation of a UTC timestamp to a display string.
+
+    The old form was `t.isoformat().replace('000', 'Z')`, a blind string replace meant to turn
+    trailing microseconds into a Z. str.replace takes every match, not the last one, so it ate
+    digits in the middle of the fraction and left the rest behind:
+
+        .806000 -> .806Z    (what it was aiming for)
+        .760000 -> .76Z0    an invalid timestamp: new Date() in a browser returns Invalid Date
+        .000000 -> .ZZ
+        .123456 -> .123456  no Z at all
+
+    Seen in prod on 2026-12-03: an execution's start_time came back as
+    "2026-11-16T16:57:20.76Z0" while its message_received_time and finish_time were fine, so
+    anything reading start_time got nothing. isoformat's own timespec does this properly.
+    """
     if not t:
         return "None"
     try:
-        dt = t.isoformat().replace('000', 'Z')
+        if t.tzinfo is not None:
+            t = t.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        dt = t.isoformat(timespec='milliseconds') + 'Z'
     except AttributeError as e:
         logger.error(f"Did not receive datetime object. Received object of type {type(t)}. Object: {t}. Exception: {e}")
         raise errors.DAOError("Error retrieving time data.")
@@ -112,12 +128,45 @@ def display_time(t):
     return dt
 
 
+# $facet returns the whole page as one document, which is subject to the 16MB BSON cap;
+# bound the page size instead of letting limit=10000000 fail (or succeed slowly).
+SEARCH_MAX_LIMIT = int(conf.get('search_max_limit') or 1000)
+
+
+def parse_actor_id_filter_value(tenant, key, val):
+    """Turn a user-supplied actor_id search value into what Mongo stores (the dbid,
+    "<tenant>_<id>"). This is the ONE place search prefixes actor ids:
+    - a plain id is prefixed; a value already prefixed with "<tenant>_" (the per-actor
+      endpoints pass g.db_id, and older clients pass dbids) is left alone;
+    - .in/.nin take a JSON list and are mapped element-wise, after parsing;
+    - .like/.nlike are regexes and are passed through unchanged (an unanchored pattern
+      already matches inside the dbid).
+    """
+    if '.like' in key or '.nlike' in key:
+        return val
+    if isinstance(val, str) and val.strip().startswith('['):
+        try:
+            val = json.loads(val.replace("'", '"'))
+        except json.JSONDecodeError:
+            pass
+    prefix = f'{tenant}_'
+
+    def one(v):
+        if isinstance(v, str) and not v.startswith(prefix):
+            return prefix + v
+        return v
+    if isinstance(val, list):
+        return [one(v) for v in val]
+    return one(val)
+
+
 class Search():
-    def __init__(self, args, search_type, tenant, user):
+    def __init__(self, args, search_type, tenant, user, admin=False):
         self.args = args
         self.search_type = search_type.lower()
         self.tenant = tenant
         self.user = user
+        self.admin = admin
 
     def search(self):
         """
@@ -126,20 +175,55 @@ class Search():
         to first perform a full-text search. Following that permissions are
         checked, variable matching is attempted, logical operators are attempted,
         and truncation is performed.
+
+        Uses $facet to perform server-side sort, skip, limit, and total_count
+        in a single aggregation round trip.
         """
         logger.info(f'Received a request to search. Search type: {self.search_type}')
 
         queried_store, security = self.get_db_specific_sections()
-        search, query, skip, limit = self.arg_parser()
+        search, query, skip, limit, sort_by, order_by = self.arg_parser()
 
-        # Pipeline initially made use of 'project', I've opted to instead
-        # do all post processing in 'post_processing()' for simplicity.
-        pipeline = search + query + security
+        # Build sort stage: user-specified sort takes priority, then textScore (applied in
+        # arg_parser's $text stage). Both carry an _id tiebreaker: without a total order,
+        # $sort + $skip/$limit can return the same document on two pages and skip another.
+        sort_stage = []
+        if sort_by:
+            direction = 1 if order_by == 'asc' else -1
+            sort_stage = [{'$sort': {sort_by: direction, '_id': 1}}]
+        elif not any('$sort' in stage for stage in search):
+            # No caller sort and no textScore sort: $skip/$limit over an unspecified order can
+            # hand back the same document on two pages. _id is what the textScore sort fell
+            # back to anyway (one term, so every document scored the same), so the order a
+            # caller saw before has not changed.
+            sort_stage = [{'$sort': {'_id': 1}}]
+
+        # Use $facet to get total_count and paginated data in one query. The compound
+        # (tenant/actor_id, <time field>) indexes in stores.py are reachable now that a
+        # search without search=/exactsearch= emits no leading $text stage (see arg_parser).
+        base_pipeline = search + query + security
+        if self.search_type == 'executions':
+            # the outbox copy holds the message body: only its sender and the reconciler may see it
+            base_pipeline = base_pipeline + [{'$project': {'queued_message': 0}}]
+        pipeline = base_pipeline + [
+            {'$facet': {
+                'metadata': [{'$count': 'total_count'}],
+                'data': sort_stage + [{'$skip': skip}, {'$limit': limit}]
+            }}
+        ]
         start = time.time()
-        full_search_res = list(queried_store.aggregate(pipeline))
-        logger.info(f'Got search response in {time.time() - start} seconds.'\
-                    f'Pipeline: {pipeline} First two results: {full_search_res[0:1]}')
-        final_result = self.post_processing(full_search_res, skip, limit)
+        facet_result = list(queried_store.aggregate(pipeline))
+        logger.info(f'Got search response in {time.time() - start} seconds. '
+                    f'Pipeline: {pipeline}')
+
+        # Extract results from $facet output.
+        if facet_result and facet_result[0].get('metadata'):
+            total_count = facet_result[0]['metadata'][0]['total_count']
+        else:
+            total_count = 0
+        full_search_res = facet_result[0].get('data', []) if facet_result else []
+
+        final_result = self.post_processing(full_search_res, total_count, skip, limit)
         return final_result
 
     def get_db_specific_sections(self):
@@ -158,20 +242,24 @@ class Search():
         try:
             queried_store = store_dict[self.search_type]
         except KeyError:
-            raise KeyError(f"Inputted search_type is invalid, must"\
-                            " be one of {list(store_dict.keys())}.")
+            raise ResourceError(f"Inputted search_type is invalid, must"
+                                f" be one of {list(store_dict.keys())}.", 400)
         
-        localField = 'actor_id'
-        if self.search_type =='actors':
-            localField = '_id'
-        security = [{'$match': {'tenant': self.tenant}},
-                    {'$lookup':
-                        {'from' : 'permissions_store',
-                        'localField' : localField,
-                        'foreignField' : '_id',
-                        'as' : 'permissions'}},
-                    {'$unwind': '$permissions'},
-                    {'$match': {'permissions.' + self.user: {'$exists': True}}}]
+        # Admins get tenant-wide access; non-admins are filtered by permissions.
+        if self.admin:
+            security = [{'$match': {'tenant': self.tenant}}]
+        else:
+            localField = 'actor_id'
+            if self.search_type =='actors':
+                localField = '_id'
+            security = [{'$match': {'tenant': self.tenant}},
+                        {'$lookup':
+                            {'from' : 'permissions_store',
+                            'localField' : localField,
+                            'foreignField' : '_id',
+                            'as' : 'permissions'}},
+                        {'$unwind': '$permissions'},
+                        {'$match': {'permissions.' + self.user: {'$exists': True}}}]
 
         return queried_store, security
 
@@ -185,11 +273,17 @@ class Search():
         specified. For example, '_links.owner'.
         """
         query = []
-        # Always searches by tenant to increase speed of search
+        # The tenant is the first term of the free-text search, but on its own it is not a
+        # reason to run one: `security` already matches the tenant, so a $text stage here
+        # would only buy a text-index scan. has_text says whether a caller asked for one.
         search = f'"{self.tenant}"'
+        has_text = False
         # Initial paging settings
         skip_amo = 0
         limit_amo = 100
+        # Sort settings
+        sort_by = None
+        order_by = 'desc'
 
         # Converts everything to snake case as that's what Mongo holds.
         # This means that snake case input will always work, but not camel case.
@@ -202,7 +296,7 @@ class Search():
         # Checks each key given by the requests query parameters.
         for key, val in self.args.items():
             # Ignores x-nonce as that's for Abaco authentication, not search.
-            if key == "x-nonce":
+            if key == "x-nonce" or key == "x-actors-admin":
                 pass
             # Adds vals matched to 'search' to the 'search' string which will
             # later be added to the pipeline
@@ -210,35 +304,67 @@ class Search():
                 if isinstance(val, list):
                     joined_val = ' '.join(val)
                     search = search + f' {joined_val}'
+                    has_text = True
                 else:
                     search = search + f' {val}'
+                    has_text = True
             # Same as 'search', but with double quotation around the value
             elif key == "exactsearch":
                 if isinstance(val, list):
                     joined_val = '" "'.join(val)
                     search = search + f' "{joined_val}"'
+                    has_text = True
                 else:
                     search = search + f' "{val}"'
+                    has_text = True
             # Checks for only one limit and skip, sets. Raises errors.
             elif key == "skip" or key == "limit":
                 try:
                     val = int(val)
                 except ValueError:
-                    raise ValueError(f'Inputted "{key}" paramater must be an int. Received: {val}')
+                    raise ResourceError(f'Inputted "{key}" paramater must be an int. Received: {val}', 400)
                 if val < 0:
-                    raise ValueError(f'Inputted "{key}" must be positive. Received: {val}')
+                    raise ResourceError(f'Inputted "{key}" must be positive. Received: {val}', 400)
                 if key == "skip":
                     skip_amo = val
                 if key == "limit":
-                    limit_amo = val
+                    if val == 0:
+                        # $limit: 0 is a Mongo error; the old code returned everything.
+                        raise ResourceError('Inputted "limit" must be at least 1. Received: 0', 400)
+                    # clamp rather than reject; record_limit in the response metadata
+                    # shows the effective page size.
+                    limit_amo = min(val, SEARCH_MAX_LIMIT)
+            elif key == "sort_by":
+                allowed_sort_fields = [
+                    'create_time', 'last_update_time', 'start_time', 'finish_time',
+                    'message_received_time', 'last_execution_time', 'last_health_check_time',
+                    'name', 'image', 'status', 'owner', 'id', 'runtime', 'cpu', 'io',
+                    'worker_id', 'executor', 'exit_code'
+                ]
+                if val not in allowed_sort_fields:
+                    raise ResourceError(f'Inputted sort_by field "{val}" is not allowed. '
+                                     f'Allowed fields: {allowed_sort_fields}', 400)
+                sort_by = val
+            elif key == "order_by":
+                if val.lower() not in ('asc', 'desc'):
+                    raise ResourceError(f'Inputted order_by must be "asc" or "desc". Received: {val}', 400)
+                order_by = val.lower()
             else:
+                # The actor_id field is stored in Mongo as a db_id (e.g. "tenant_hashid"),
+                # but users pass the human-readable id. parse_actor_id_filter_value parses
+                # the value (a string, or a JSON list for .in/.nin) and THEN prefixes it
+                # element-wise. No float/bool coercion: an id is always a string.
+                is_actor_id_key = key.split('.')[0] == 'actor_id'
+
                 # Keys in the mongo db that should neccessitate datetime objects.
                 time_keys = ['start_time', 'message_received_time', 'last_execution_time',
                             'last_update_time', 'StartedAt', 'FinishedAt', 'create_time',
                             'last_health_check_time']
                 # Trying lots of types to parse inputted strings.
+                if is_actor_id_key:
+                    val = parse_actor_id_filter_value(self.tenant, key, val)
                 # Boolean check
-                if val.lower() == 'false':
+                elif val.lower() == 'false':
                     val = False
                 elif val.lower() == 'true':
                     val = True
@@ -251,7 +377,7 @@ class Search():
                 elif any(time_key in key for time_key in time_keys):
                     if '.between' in key:
                         if not ',' in val:
-                            raise ValueError('Between must have two variables seperated by a comma. Ex. io.between=20,40')
+                            raise ResourceError('Between must have two variables seperated by a comma. Ex. io.between=20,40', 400)
                         time1, time2 = val.split(',')
                         time1 = self.broad_ISO_to_datetime(time1)
                         time2 = self.broad_ISO_to_datetime(time2)
@@ -294,17 +420,17 @@ class Search():
                                 key = key.split('.between')[0]
                                 query += [{'$match': {key: {'$gte': val[0], '$lte': val[1]}}}]
                             else:
-                                raise ValueError("The values given to .between should be either float or ISO 8601 datetime.")
+                                raise ResourceError("The values given to .between should be either float or ISO 8601 datetime.", 400)
                         else:
                             if not ',' in val:
-                                raise ValueError('Between must have two variables seperated by a comma. Ex. io.between=20,40')
+                                raise ResourceError('Between must have two variables seperated by a comma. Ex. io.between=20,40', 400)
                             key = key.split('.between')[0]
                             val1, val2 = val.split(',')
                             try:
                                 val1 = float(val1)
                                 val2 = float(val2)
                             except ValueError:
-                                raise ValueError("The values given to .between should be either float or ISO 8601 datetime.")
+                                raise ResourceError("The values given to .between should be either float or ISO 8601 datetime.", 400)
                             query += [{'$match': {key: {'$gte': val1, '$lte': val2}}}]
                     # '.nlike' requires some regex magic to attempt parity with SQL "nlike"
                     elif '.nlike' in key:
@@ -318,13 +444,24 @@ class Search():
                     else:
                         query += [{'$match': {key: val}}]
         
-        # As mentioned, search gets added to the stanza and sort is done by
-        # textScore. Always is done as search always include tenant for speed.
-        search = [{'$match': {'$text': {'$search': search}}},
-                  {'$sort': {'score': {'$meta': 'textScore'}}}]
-        return search, query, skip_amo, limit_amo
+        # A $text stage costs a text-index scan plus a BLOCKING textScore sort of every
+        # document it matches, before any $skip/$limit can apply -- and it must come first
+        # in the pipeline, which is why the compound (tenant, <time field>) indexes could
+        # never be used. Matching the tenant alone through it bought nothing that the
+        # `security` stage's {'tenant': ...} match does not already do, and cost 20 s on a
+        # populated prod store (measured 2026-12-03: every /v3/actors/search/executions
+        # request, whatever its limit, filters or sort). So it runs only when a caller
+        # actually passed search= or exactsearch=.
+        if not has_text:
+            return [], query, skip_amo, limit_amo, sort_by, order_by
+        stages = [{'$match': {'$text': {'$search': search}}}]
+        if not sort_by:
+            # textScore decides the order only when the caller asked for none; otherwise the
+            # $facet's own $sort replaces it and sorting twice is wasted work.
+            stages.append({'$sort': {'score': {'$meta': 'textScore'}, '_id': 1}})
+        return stages, query, skip_amo, limit_amo, sort_by, order_by
 
-    def post_processing(self, search_list, skip, limit):
+    def post_processing(self, search_list, total_count, skip, limit):
         """
         This function performs post processing on the results. Post processing
         entails fixing times to display_times, changing case, eliminated
@@ -332,9 +469,6 @@ class Search():
         is dependent on the search_type performed.
         """
         logger.info(f'Starting post_processing for search with search_type: {self.search_type}')
-
-        total_count = len(search_list)
-        search_list = search_list[skip: skip + limit]
 
         # Does post processing on execution db searches.
         if self.search_type == 'executions':
@@ -443,7 +577,9 @@ class Search():
         metadata = {"total_count": total_count,
                     "records_skipped": skip,
                     "record_limit": limit,
-                    "count_returned": len(search_list)}
+                    "count_returned": len(search_list),
+                    "search_type": self.search_type,
+                    "tenant": self.tenant}
         if case == 'camel':
             case_corrected_metadata = dict_to_camel(metadata)
         else:
@@ -453,6 +589,12 @@ class Search():
         # _metadata and search for the search results.
         final_result = {"_metadata": case_corrected_metadata,
                         "search": case_corrected_list}
+
+        if self.admin:
+            final_result["_admin_metadata"] = {
+                "admin_search": True
+            }
+
         return final_result
 
     def broad_ISO_to_datetime(self, dt_str):
@@ -494,9 +636,9 @@ class Search():
             except:
                 pass
         # If no parse was successful, error!
-        raise ValueError("Inputted datetime was in an incorrect format."\
+        raise ResourceError("Inputted datetime was in an incorrect format."\
                         " Please refer to docs and follow ISO 8601 formatting."\
-                        " e.g. '2020-05-01T14:45:41.591Z'")
+                        " e.g. '2020-05-01T14:45:41.591Z'", 400)
 
 
 class Event(object):
@@ -566,7 +708,10 @@ class Event(object):
             logger.debug("No link or webhook supplied for this event. Not publishing to the EventsChannel.")
             return None
         ch = EventsChannel()
-        ch.put_event(self.data)
+        try:
+            ch.put_event(self.data)
+        finally:
+            ch.close()
 
 
 class ActorEvent(Event):
@@ -986,6 +1131,12 @@ class Actor(AbacoDAO):
     def display(self):
         """Return a representation fit for display."""
         self.update(self.get_hypermedia())
+        # Resolve effective log_ex so the API never returns null when a default applies.
+        if not self.get('log_ex'):
+            try:
+                self['log_ex'] = Actor.get_actor_log_ttl(self['db_id'])
+            except Exception:
+                pass
         self.pop('db_id')
         self.pop('executions')
         self.pop('tenant')
@@ -1016,15 +1167,27 @@ class Actor(AbacoDAO):
         if worker_id:
             logger.info("Actor.ensure_one_worker() putting message on command "
                         f"channel for worker_id: {worker_id}")
-            ch = CommandChannel(name=self.queue)
-            ch.put_cmd(actor_id=self.db_id,
-                       worker_id=worker_id,
-                       image=self.image,
-                       revision=self.revision,
-                       tenant=self.tenant,
-                       site_id=site_id,
-                       stop_existing=False)
-            ch.close()
+            try:
+                ch = CommandChannel(name=self.queue)
+                try:
+                    ch.put_cmd(actor_id=self.db_id,
+                               worker_id=worker_id,
+                               image=self.image,
+                               revision=self.revision,
+                               tenant=self.tenant,
+                               site_id=site_id,
+                               stop_existing=False)
+                finally:
+                    ch.close()
+            except Exception:
+                # No spawner will ever start this worker, and while its REQUESTED record exists every later
+                # ensure_one_worker() for the actor sees "a worker exists" and requests none. (If the command
+                # did reach the queue after all, the spawner finds no record and skips it.)
+                try:
+                    Worker.delete_worker(self.db_id, worker_id, site_id)
+                except Exception as e:
+                    logger.error(f"could not remove REQUESTED worker {worker_id} after its command failed: {e}")
+                raise
             return worker_id
         else:
             logger.debug("Actor.ensure_one_worker() returning None.")
@@ -1526,8 +1689,7 @@ class Execution(AbacoDAO):
         executions_store[site()][f'{actor_id}_{execution.id}'] = execution
         abaco_metrics_store[site()].full_update(
             {'_id': f'{datetime.date.today()}-stats'},
-            {'$inc': {'execution_total': 1},
-             '$addToSet': {'execution_dbids': f'{actor_id}_{execution.id}'}},
+            {'$inc': {'execution_total': 1}},
              upsert=True)
 
         stop_timer = timeit.default_timer()
@@ -1562,6 +1724,39 @@ class Execution(AbacoDAO):
             logger.critical(f"Execution.add_worker_id took {ms} to run for actor {actor_id}, execution: {execution_id}, worker: {worker_id}")
 
 
+    RECOVERABLE_MESSAGE_MAX_BYTES = 65536
+    OUTBOX_EXCLUDED_PARAMS = ('x-nonce',)
+
+    @classmethod
+    def store_queued_message(cls, actor_id, execution_id, message, d):
+        """Persist a bounded copy of the queued message on the execution record, making
+        Mongo the outbox: if the rabbit message is ever lost (broker wipe, crash between
+        confirm and consume), the health reconciler can re-publish it from here. Binary
+        and oversized messages are skipped -- those executions are flagged unrecoverable
+        by the reconciler instead of replayed."""
+        # OPT-IN: storing message copies is new behavior on every POST (doc growth,
+        # replay semantics), so it is off unless message_outbox is set in config. With
+        # it off the reconciler still runs in detect-only mode: lost messages surface
+        # as ERROR instead of hanging in SUBMITTED forever, but nothing is re-published.
+        if not conf.get('message_outbox'):
+            return False
+        try:
+            if isinstance(message, bytes):
+                return False
+            # d carries the request's query parameters; never persist credentials (x-nonce) in the copy
+            d = {k: v for k, v in d.items() if str(k).lower() not in cls.OUTBOX_EXCLUDED_PARAMS}
+            if len(json.dumps({'m': message, 'd': d}, default=str).encode()) > cls.RECOVERABLE_MESSAGE_MAX_BYTES:
+                return False
+            # NOTE: AbstractStore.update() is an abstract no-op that MongoStore never
+            # overrides -- calling it silently discards the write. Tuple-key assignment
+            # is the real field-update API.
+            executions_store[site()][f'{actor_id}_{execution_id}', 'queued_message'] = \
+                {'message': message, 'd': d}
+            return True
+        except Exception as e:
+            logger.warning(f"could not store queued message for {actor_id}_{execution_id}: {e}")
+            return False
+
     @classmethod
     def update_status(cls, actor_id, execution_id, status):
         """
@@ -1577,6 +1772,12 @@ class Execution(AbacoDAO):
             executions_store[site()][f'{actor_id}_{execution_id}', 'status'] = status
             logger.debug("status updated for execution: {} actor: {}. New status: {}".format(
             execution_id, actor_id, status))
+            if status != SUBMITTED and conf.get('message_outbox'):
+                # the outbox copy is only ever replayed while SUBMITTED; keeping it would hold a copy of
+                # every message (in the $** text index too) for the life of the execution record
+                executions_store[site()].full_update({'_id': f'{actor_id}_{execution_id}',
+                                                      'queued_message': {'$exists': True}},
+                                                     {'$unset': {'queued_message': ''}})
         except KeyError as e:
             logger.error("Could not update status. KeyError: {}. actor: {}. ex: {}. status: {}".format(
                 e, actor_id, execution_id, status))
@@ -1886,18 +2087,16 @@ class Worker(AbacoDAO):
 
     @classmethod
     def delete_worker(cls, actor_id, worker_id, site_id=None):
-        """Deletes a worker from the worker store. Uses Redis optimistic locking to provide thread-safety since multiple
-        clients could be attempting to delete workers at the same time. Pass db_id as `actor_id`
-        parameter.
+        """Deletes a worker from the worker store. Idempotent — returns gracefully if the worker
+        is already gone. Pass db_id as `actor_id` parameter.
         """
         site_id = site_id or site()
         logger.debug(f"top of delete_worker(). actor_id: {actor_id}; worker_id: {worker_id}")
         try:
             wk = workers_store[site_id].pop_field([f'{actor_id}_{worker_id}'])
             logger.info(f"worker deleted. actor: {actor_id}. worker: {worker_id}.")
-        except KeyError as e:
-            logger.info(f"KeyError deleting worker. actor: {actor_id}. worker: {actor_id}. exception: {e}")
-            raise errors.WorkerException("Worker not found.")
+        except KeyError:
+            logger.warning(f"delete_worker called but worker already gone. actor: {actor_id}. worker: {worker_id}.")
 
     @classmethod
     def ensure_one_worker(cls, actor_id, tenant, site_id=None):
@@ -1922,8 +2121,7 @@ class Worker(AbacoDAO):
             val = workers_store[site_id][f'{actor_id}_{worker_id}'] = worker
             abaco_metrics_store[site_id].full_update(
                 {'_id': f'{datetime.date.today()}-stats'},
-                {'$inc': {'worker_total': 1},
-                 '$addToSet': {'worker_dbids': f'{actor_id}_{worker_id}'}},
+                {'$inc': {'worker_total': 1}},
                 upsert=True)
             logger.info(f"got worker: {val} from add_if_empty.")
             return worker_id
@@ -1949,16 +2147,14 @@ class Worker(AbacoDAO):
             workers_store[site()][f'{actor_id}_{worker_id}'] = worker
             abaco_metrics_store[site()].full_update(
                 {'_id': f'{datetime.date.today()}-stats'},
-                {'$inc': {'worker_total': 1},
-                 '$addToSet': {'worker_dbids': f'{actor_id}_{worker_id}'}},
+                {'$inc': {'worker_total': 1}},
                 upsert=True)
             logger.info(f"added additional worker with id: {worker_id} to workers_store[site()].")
         except KeyError:
             workers_store[site()].add_if_empty([f'{actor_id}_{worker_id}'], worker)
             abaco_metrics_store[site()].full_update(
                 {'_id': f'{datetime.date.today()}-stats'},
-                {'$inc': {'worker_total': 1},
-                 '$addToSet': {'worker_dbids': f'{actor_id}_{worker_id}'}},
+                {'$inc': {'worker_total': 1}},
                 upsert=True)
             logger.info(f"added first worker with id: {worker_id} to workers_store[site()].")
         return worker_id
@@ -2119,7 +2315,7 @@ def permission_process(permissions, user, level, item):
             return True
         # otherwise, check if the permission belongs to this user and has the necessary level
         if p_user == user:
-            p_pem = codes.PermissionLevel(p_name)
+            p_pem = PermissionLevel(p_name)
             if p_pem >= level:
                 logger.info(f"Allowing request - user has appropriate permission with {item}.")
                 return True

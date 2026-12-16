@@ -46,6 +46,7 @@
     "docker_dd": "unix://var/run/docker.sock",
     "worker_init_count": 1,
     "worker_autoscaling": true,
+    "cors_origins": ["*"],
     "worker_max_run_time": -1,
     "worker_max_cpus": 1000000000,
     "worker_worker_ttl": 86400,

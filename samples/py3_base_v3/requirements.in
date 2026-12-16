@@ -1,0 +1,6 @@
+# Top-level dependencies of abacosamples/py3_base_v3. requirements.txt is generated from this:
+#   uv pip compile requirements.in --python-version 3.12 -o requirements.txt
+# tapipy.actors provides get_context(), get_binary_message(), send_python_result() etc.
+tapipy==26.4.0
+# Same cloudpickle as the abaco image (uv.lock): pickles from the tests/clients must load here.
+cloudpickle==3.1.3

@@ -67,6 +67,9 @@ else
 export abaco_path := $(PWD)
 endif
 
+# make build FLASKBASE_TAG=latest -> build on a local tapis/flaskbase (default: Dockerfile's pin)
+FLASKBASE_TAG ?=
+
 ifdef in_jenkins
 unexport interactive
 else
@@ -107,6 +110,9 @@ ifeq ($(BACKEND),docker)
 	@sed -i 's/"version".*/"version": "$(TAG)",/g' config-local.json
 	@echo "  🔥 : Running docker-compose up."
 	@echo ""
+	@# abaco.log is bind-mounted as a FILE by every service; on a fresh checkout it does
+	@# not exist and docker would create a directory in its place, failing the mount.
+	@touch abaco.log
 	@docker-compose --project-name=abaco up -d
 
 else ifeq ($(BACKEND),minikube)
@@ -151,7 +157,7 @@ build-docker: vars
 
 	@echo "  🌎 : Using backend: $(LCYAN)docker$(NC)"
 	@echo ""
-	docker build -t $(SERVICE_NAME)/core-v3:$$TAG ./
+	docker build $(if $(FLASKBASE_TAG),--build-arg FLASKBASE_TAG=$(FLASKBASE_TAG)) -t $(SERVICE_NAME)/core-v3:$$TAG ./
 	@echo ""
 	docker build -t $(SERVICE_NAME)/nginx:$$TAG images/nginx/.
 	@echo ""
@@ -163,7 +169,7 @@ build-minikube: vars
 
 	@echo "  🌎 : Using backend: $(LCYAN)minikube$(NC)"
 	@echo ""
-	minikube image build -t $(SERVICE_NAME)/core-v3:$$TAG ./
+	minikube image build $(if $(FLASKBASE_TAG),--build-opt=build-arg=FLASKBASE_TAG=$(FLASKBASE_TAG)) -t $(SERVICE_NAME)/core-v3:$$TAG ./
 	minikube image build -t $(SERVICE_NAME)/nginx:$$TAG images/nginx/.
 	@echo ""
 

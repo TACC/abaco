@@ -6,7 +6,7 @@ import threading
 import time
 import timeit
 
-from channelpy.exceptions import ChannelClosedException, ChannelTimeoutException
+from queues import ChannelClosedException, ChannelTimeoutException
 from flask import g, request, render_template, make_response, Response
 from flask_restful import Resource, Api, inputs
 from werkzeug.exceptions import BadRequest
@@ -14,6 +14,7 @@ from parse import parse
 
 from auth import check_permissions, check_config_permissions, get_uid_gid_homedir, get_token_default, tenant_can_use_tas
 from channels import ActorMsgChannel, CommandChannel, ExecutionResultsChannel, WorkerChannel
+from queues import RABBIT_ERRORS, PUBLISH_REFUSED_ERRORS, delete_queue
 from codes import ERROR, SUBMITTED, COMPLETE, SHUTTING_DOWN, PERMISSION_LEVELS, ALIAS_NONCE_PERMISSION_LEVELS, READ, \
     UPDATE, EXECUTE, PERMISSION_LEVELS, PermissionLevel, READY, REQUESTED, SPAWNER_SETUP, PULLING_IMAGE, CREATING_CONTAINER, \
     UPDATING_STORE, SHUTDOWN_REQUESTED
@@ -26,6 +27,7 @@ from stores import actors_store, alias_store, configs_store, configs_permissions
     executions_store, logs_store, nonce_store, permissions_store, abaco_metrics_store, SITE_LIST
 from worker import shutdown_workers, shutdown_worker
 import encrypt_utils
+import rabbit_mgmt
 
 from prometheus_client import start_http_server, Summary, MetricsHandler, Counter, Gauge, generate_latest
 
@@ -41,7 +43,6 @@ message_gauges = {}
 rate_gauges = {}
 last_metric = {}
 
-
 try:
     ACTOR_MAX_WORKERS = conf.get("spawner_max_workers_per_actor")
 except:
@@ -54,13 +55,38 @@ logger.info(f"METRICS - running with ACTOR_MAX_WORKERS = {ACTOR_MAX_WORKERS}")
 
 num_init_workers = conf.worker_init_count
 
+# Query params that never make a list endpoint a search: x-nonce authenticates and
+# x-actors-admin only widens the scope of a search. Any other param switches GET /actors,
+# /executions, /logs and /workers from the list shape to the {_metadata, search} shape.
+NON_SEARCH_ARGS = ('x-nonce', 'x-actors-admin')
+
+
+def is_search_request(args):
+    """True when the request carries at least one real search/filter parameter."""
+    return any(k not in NON_SEARCH_ARGS for k in args)
+
+
+def admin_search_scope():
+    """Tenant-wide (admin) search scope only when explicitly requested -- X-Actors-Admin
+    header or x-actors-admin query param -- AND the user has the admin role. Never for a
+    nonce-authenticated request: a nonce grants access to one actor, but authorization()
+    computes the nonce owner's roles, so an admin's webhook nonce would otherwise read every
+    actor's executions, workers and logs in the tenant."""
+    if 'x-nonce' in request.args:
+        return False
+    admin_requested = request.headers.get('X-Actors-Admin', '').lower() == 'true' or \
+                      request.args.get('x-actors-admin', '').lower() == 'true'
+    return bool(getattr(g, 'admin', False)) and admin_requested
+
+
 class SearchResource(Resource):
     def get(self, search_type):
         """
         Does a broad search with args and search_type passed to this resource.
         """
         args = request.args
-        result = Search(args, search_type, g.request_tenant_id, g.request_username).search()
+        use_admin = admin_search_scope()
+        result = Search(args, search_type, g.request_tenant_id, g.request_username, use_admin).search()
         return ok(result=result, msg="Search completed successfully.")
 
 
@@ -133,6 +159,7 @@ class CronResource(Resource):
             d['_abaco_execution_id'] = exc
             d['_abaco_Content_Type'] = 'str'
             d['_abaco_actor_revision'] = actor.get('revision')
+            Execution.store_queued_message(actor_id, exc, "This is your cron execution", d)
             ch = ActorMsgChannel(actor_id=actor_id)
             ch.put_msg(message="This is your cron execution", d=d)
             ch.close()
@@ -142,6 +169,27 @@ class CronResource(Resource):
         else:
             logger.debug("Actor's cron is not activated, but next execution will be incremented")
             actors_store[site()][actor_id, 'cron_next_ex'] = Actor.set_next_ex(actor, actor_id)
+
+
+def get_queue_depths(site_id):
+    """Fetch the message depth of every queue in a site's vhost with a single call to the
+    RabbitMQ management API. Returns a dict of queue name -> READY message count, or None if
+    the management API could not be reached. Unlike constructing a channel object, this never
+    opens an AMQP connection and never (re)declares a queue.
+
+    The count is `messages_ready`, not `messages` (ready + unacked): a worker acks only after
+    its execution finishes, so unacked messages are executions already running, and counting
+    them made the autoscaler add a worker per running execution. messages_ready is also what
+    every caller got before the management-API switch (queue_declare(passive=True)
+    .message_count, i.e. len(channel)), so the admin and utilization numbers keep their
+    meaning.
+    """
+    try:
+        return {q["name"]: q.get("messages_ready") or 0
+                for q in rabbit_mgmt.list_queues(site_id, ("name", "messages_ready"))}
+    except Exception as e:
+        logger.error(f"Could not fetch queue depths from the RabbitMQ management API for site {site_id}; e: {e}")
+        return None
 
 
 class MetricsResource(Resource):
@@ -163,22 +211,25 @@ class MetricsResource(Resource):
         g.site_id = site_id
         logger.debug(f"AUTOSCALER starting run for site: {site()} --------")
 
+        # one management API call gives the depth of every queue in the vhost; previously this
+        # loop opened a new AMQP connection per actor per run just to read its inbox depth.
+        depths = get_queue_depths(site_id)
+        if depths is None:
+            logger.error("Autoscaler skipping run; queue depths unavailable.")
+            return
+
         # autoscaler does not manage stateful actors or actors in ERROR or SHUTTING_DOWN status:
         actors = actors_store[site()].items({"stateless": True, "status": {"$nin": [ERROR, SHUTTING_DOWN]}})
 
         # iterate over each actor and check how many pending message it has:
         for actor in actors:
-            try:
-                ch = ActorMsgChannel(actor_id=actor["db_id"])
-                inbox_length = len(ch._queue._queue)
-            except Exception as e:
-                logger.error(f"Exception connecting to ActorMsgChannel: {e}")
-                # if we get an exception, move on to the next actor
-                continue
+            # a missing queue means the actor has never been messaged (or its queue was deleted);
+            # treat as an empty inbox rather than re-declaring the queue.
+            inbox_length = depths.get(f'actor_msg_{actor["db_id"]}', 0)
             if inbox_length == 0:
                 self.check_for_scale_down(actor)
             else:
-                self.check_for_scale_up(actor, inbox_length)
+                self.check_for_scale_up(actor, inbox_length, depths)
 
     def check_for_scale_down(self, actor):
         # Check each actor and see if we need to scale down
@@ -192,36 +243,37 @@ class MetricsResource(Resource):
                                                                            SHUTDOWN_REQUESTED]}})
         ready_workers = [w for w in viable_workers if w['status'] == 'READY']
         if is_sync_actor:
-            sync_max_idle_time = conf.workers_sync_max_idle_time or DEFAULT_SYNC_MAX_IDLE_TIME
+            sync_max_idle_time = conf.get('worker_sync_max_idle_time') or DEFAULT_SYNC_MAX_IDLE_TIME
             # if all the viable workers are ready workers, we need to save one ready worker because it is a sync
             # actor. however, if some viable worker is not ready, we can save that one and therefore shutdown all
             # ready workers.
             if len(ready_workers) == len(viable_workers):
                 # iterate through the ready workers and see if any of them are within the sync ttl
                 worker_idx_to_save = -1
-                best_worker_ttl = sync_max_idle_time
+                best_worker_idle = datetime.timedelta(seconds=sync_max_idle_time)
                 for idx, worker in enumerate(ready_workers):
-                    last_worker_activity_time = worker.get('last_execution_time') or worker.get('create_time') or 0
+                    last_worker_activity_time = worker.get('last_execution_time') or worker.get('create_time')
+                    if not isinstance(last_worker_activity_time, datetime.datetime):
+                        continue
+                    idle = get_current_utc_time() - last_worker_activity_time
                     # this worker is a candidate to be saved
-                    if datetime.datetime.now() - last_worker_activity_time < sync_max_idle_time:
-                        if datetime.datetime.now() - last_worker_activity_time < best_worker_ttl:
-                            # we just found a worker with a more recent activity, so update:
-                            worker_idx_to_save = idx
-                            best_worker_ttl = datetime.datetime.now() - last_worker_activity_time
+                    if idle < best_worker_idle:
+                        # we just found a worker with a more recent activity, so update:
+                        worker_idx_to_save = idx
+                        best_worker_idle = idle
                 if worker_idx_to_save >= 0:
                     ready_workers.pop(worker_idx_to_save)
         for worker in ready_workers:
             logger.info(f"autoscaler stopping worker {worker['id']} for actor {actor_id}")
             shutdown_worker(actor_id, worker['id'], delete_actor_ch=False)
 
-    def check_for_scale_up(self, actor, inbox_length):
+    def check_for_scale_up(self, actor, inbox_length, depths):
         # Check each actor and see if we need to scale up
         actor_id = actor["db_id"]
         logger.debug(f"top of check_for_scale_up; actor_id: {actor_id}; inbox_length: {inbox_length}")
 
         channel_name = actor.get('queue') or 'default'
-        ch = CommandChannel(name=channel_name)
-        cmd_length = len(ch._queue._queue)
+        cmd_length = depths.get(f'command_channel_{channel_name}', 0)
 
         try:
             max_cmd_length = int(conf.spawner_max_cmd_length)
@@ -274,6 +326,8 @@ class AdminActorsResource(Resource):
         logger.debug("top of GET /admin")
         case = conf.web_case
         actors = []
+        # one management API call for every inbox depth instead of an AMQP connection per actor
+        depths = get_queue_depths(site()) or {}
         try:
             for actor in actors_store[site()].items():
                 actor = Actor.from_db(actor)
@@ -282,9 +336,7 @@ class AdminActorsResource(Resource):
                     if case == 'camel':
                         worker = dict_to_camel(worker)
                     actor.workers.append(worker)
-                ch = ActorMsgChannel(actor_id=actor.db_id)
-                actor.messages = len(ch._queue._queue)
-                ch.close()
+                actor.messages = depths.get(f'actor_msg_{actor.db_id}', 0)
                 summary = ExecutionsSummary(db_id=actor.db_id)
                 actor.executions = summary.total_executions
                 actor.runtime = summary.total_runtime
@@ -796,11 +848,11 @@ class AbacoUtilizationResource(Resource):
             except KeyError as e:
                 # Stat docs created daily, so some days there might not be stats in them
                 continue
-        ch = CommandChannel()
+        depths = get_queue_depths(site()) or {}
         result = {'currentActors': num_current_actors,
                   'totalActors': total_actors,
                   'workers': num_workers,
-                  'commandQueue': len(ch._queue._queue)
+                  'commandQueue': depths.get('command_channel_default', 0)
                   }
         return ok(result=result, msg="Abaco utilization returned successfully.")
 
@@ -808,11 +860,12 @@ class ActorsResource(Resource):
 
     def get(self):
         logger.debug("top of GET /actors")
-        if len(request.args) > 1 or (len(request.args) == 1 and not 'x-nonce' in request.args):
+        if is_search_request(request.args):
             args_given = request.args
             args_full = {}
             args_full.update(args_given)
-            result = Search(args_full, 'actors', g.request_tenant_id, g.request_username).search()
+            use_admin = admin_search_scope()
+            result = Search(args_full, 'actors', g.request_tenant_id, g.request_username, use_admin).search()
             return ok(result=result, msg="Actors search completed successfully.")
         else:
             # Pipeline puts permissions.user = "level" on actor obj.
@@ -964,8 +1017,7 @@ class ActorsResource(Resource):
         actors_store[site()].add_if_empty([actor.db_id], actor)
         abaco_metrics_store[site()].full_update(
             {'_id': f'{datetime.date.today()}-stats'},
-            {'$inc': {'actor_total': 1},
-             '$addToSet': {'actor_dbids': actor.db_id}},
+            {'$inc': {'actor_total': 1}},
              upsert=True)
 
         logger.debug(f"new actor saved in db. id: {actor.db_id}. image: {actor.image}. tenant: {actor.tenant}")
@@ -1036,8 +1088,8 @@ class ActorResource(Resource):
         # NOTE: If the workers are not yet completed deleted, since they subscribe to the ActorMsgChannel,
         # there is a chance the ActorMsgChannel will survive.
         try:
-            ch = ActorMsgChannel(actor_id=id)
-            ch.delete()
+            # never declare in a delete path (see queues.delete_queue)
+            delete_queue(f'actor_msg_{id}')
             logger.info(f"Deleted actor message channel for actor: {id}")
         except Exception as e:
             # if we get an error trying to remove the inbox, log it but keep going
@@ -1469,11 +1521,14 @@ class ActorConfigResource(Resource):
 class ActorExecutionsResource(Resource):
     def get(self, actor_id):
         logger.debug(f"top of GET /actors/{actor_id}/executions")
-        if len(request.args) > 1 or (len(request.args) == 1 and not 'x-nonce' in request.args):
+        if is_search_request(request.args):
             args_given = request.args
-            args_full = {'actor_id': f'{g.request_tenant_id}_{actor_id}'}
+            # g.db_id is the auth-resolved dbid; Search's parse_actor_id_filter_value leaves an
+            # already-prefixed id alone, so the prefix is applied exactly once.
+            args_full = {'actor_id': g.db_id}
             args_full.update(args_given)
-            result = Search(args_full, 'executions', g.request_tenant_id, g.request_username).search()
+            use_admin = admin_search_scope()
+            result = Search(args_full, 'executions', g.request_tenant_id, g.request_username, use_admin).search()
             return ok(result=result, msg="Executions search completed successfully.")
         else:
             dbid = g.db_id
@@ -1576,6 +1631,7 @@ class ActorNoncesResource(Resource):
             if not args['level'] in PERMISSION_LEVELS:
                 raise DAOError("Invalid nonce description. "
                                f"The level attribute must be one of: {PERMISSION_LEVELS}")
+
         if conf.web_case == 'snake':
             if 'max_uses' in args:
                 self.validate_max_uses(args['max_uses'])
@@ -1641,7 +1697,10 @@ class ActorExecutionResource(Resource):
         logger.debug(f"issuing force quit to worker: {exc.worker_id} "
                      f"for actor_id: {actor_id} execution_id: {execution_id}")
         ch = WorkerChannel(worker_id=exc.worker_id)
-        ch.put('force_quit')
+        try:
+            ch.put('force_quit')
+        finally:
+            ch.close()
         msg = f'Issued force quit command for execution {execution_id}.'
         return ok(result=None, msg=msg)
 
@@ -1684,11 +1743,13 @@ class ActorExecutionLogsResource(Resource):
                                'execution': f'{actor.api_server}/v3/actors/{actor.id}/executions/{exc.id}'},
                     }
         logger.debug(f"top of GET /actors/{actor_id}/executions/{execution_id}/logs.")
-        if len(request.args) > 1 or (len(request.args) == 1 and not 'x-nonce' in request.args):
+        if is_search_request(request.args):
             args_given = request.args
-            args_full = {'actor_id': f'{g.request_tenant_id}_{actor_id}', '_id': execution_id}
+            # g.db_id: see ActorExecutionsResource.get.
+            args_full = {'actor_id': g.db_id, '_id': execution_id}
             args_full.update(args_given)
-            result = Search(args_full, 'logs', g.request_tenant_id, g.request_username).search()
+            use_admin = admin_search_scope()
+            result = Search(args_full, 'logs', g.request_tenant_id, g.request_username, use_admin).search()
             return ok(result=result, msg="Log search completed successfully.")
         else:
             dbid = g.db_id
@@ -1752,6 +1813,20 @@ class MessagesResource(Resource):
         ch._queue._queue.purge()
         result = {'msg': "Actor mailbox purged."}
         ch.close()
+        # a purged message will never be consumed: without this, its execution sits in
+        # SUBMITTED forever, and the health reconciler would eventually re-publish it
+        # from the outbox copy -- resurrecting messages the user explicitly discarded.
+        purged = 0
+        for e in executions_store[site()].items({'actor_id': id, 'status': SUBMITTED}):
+            try:
+                Execution.update_status(id, e['id'], ERROR)
+                executions_store[site()][f"{id}_{e['id']}", 'status_message'] = \
+                    "mailbox purged by user before this message was processed"
+                executions_store[site()][f"{id}_{e['id']}", 'queued_message'] = None
+                purged += 1
+            except Exception as ex:
+                logger.warning(f"could not mark purged execution {e.get('id')}: {ex}")
+        logger.info(f"mailbox purge marked {purged} SUBMITTED execution(s) as ERROR for {id}")
         logger.debug(f"messages purged for actor: {actor_id}.")
         result.update(get_messages_hypermedia(actor))
         return ok(result)
@@ -1840,9 +1915,14 @@ class MessagesResource(Resource):
         logger.debug(f"extra fields added to message from query parameters: {d}.")
         if synchronous:
             # actor mailbox length must be 0 to perform a synchronous execution
-            ch = ActorMsgChannel(actor_id=actor_id)
-            box_len = len(ch._queue._queue)
-            ch.close()
+            # dbid, not the bare actor_id: the inbox is actor_msg_<dbid>. With actor_id
+            # this measured (and declared!) a bogus, always-empty actor_msg_<actor_id>
+            # queue -- a fresh Raft group per actor once rabbit_queue_type is quorum.
+            ch = ActorMsgChannel(actor_id=dbid)
+            try:
+                box_len = len(ch._queue._queue)
+            finally:
+                ch.close()
             if box_len > 3:
                 raise ResourceError("Cannot issue synchronous execution when actor message queue > 0.")
         if hasattr(g, 'username'):
@@ -1875,21 +1955,74 @@ class MessagesResource(Resource):
         d['_abaco_Content_Type'] = args.get('_abaco_Content_Type', '')
         d['_abaco_actor_revision'] = actor.revision
         logger.debug(f"Final message dictionary: {d}")
-        
+        # outbox: persist a bounded copy of the message on the execution record BEFORE
+        # publishing, so a message lost from rabbit can be re-published from Mongo by
+        # the health reconciler instead of stranding the execution in SUBMITTED.
+        Execution.store_queued_message(dbid, exc, args['message'], d)
+
         before_ch_timer = timeit.default_timer()
-        ch = ActorMsgChannel(actor_id=dbid)
-        after_ch_timer = timeit.default_timer()
-        ch.put_msg(message=args['message'], d=d)
-        after_put_msg_timer = timeit.default_timer()
-        ch.close()
+        ch = None
+        publishing = False
+        try:
+            ch = ActorMsgChannel(actor_id=dbid)
+            after_ch_timer = timeit.default_timer()
+            publishing = True
+            ch.put_msg(message=args['message'], d=d)
+            after_put_msg_timer = timeit.default_timer()
+        except RABBIT_ERRORS as e:
+            if publishing and not isinstance(e, PUBLISH_REFUSED_ERRORS):
+                # AMBIGUOUS: the connection died after basic_publish handed the frames to
+                # the socket but before the broker's confirm came back (StreamLostError,
+                # ConnectionClosed, ...). The broker may well have enqueued the message,
+                # so marking the execution ERROR could contradict a run that then
+                # happens. Leave it SUBMITTED -- a worker moves it on if the message
+                # landed; the outbox reconciler (health.reconcile_lost_messages) finds it
+                # SUBMITTED-with-empty-queue if it did not -- and answer 503, because a
+                # 200 would claim a success we cannot vouch for. The body names the
+                # execution so the client checks it instead of blindly re-posting (which
+                # could run the message twice).
+                # (No status_message either: it would stick to an execution that then
+                # runs to COMPLETE.)
+                logger.error(f"enqueue of execution {exc} (actor {dbid}) is UNCONFIRMED: connection lost "
+                             f"while awaiting the publisher confirm ({type(e).__name__}): {e}")
+                raise ResourceError(f"The message broker connection was lost before it confirmed the message; it may or "
+                                    f"may not have been queued. Check execution {exc} before retrying.", 503)
+            # Definitely NOT queued: we never got as far as publishing (connect/declare
+            # failed, channel already closed), or the broker returned it (Unroutable) or
+            # refused it (Nack). The execution record already exists in SUBMITTED; surface
+            # that now instead of leaving a phantom SUBMITTED execution for the health
+            # reconciler to find 15 minutes later.
+            logger.error(f"could not enqueue message for execution {exc} (actor {dbid}): {e}")
+            try:
+                Execution.update_status(dbid, exc, ERROR)
+                executions_store[site()][f"{dbid}_{exc}", 'status_message'] = \
+                    f"message could not be queued: the message broker was unavailable ({type(e).__name__})"
+            except Exception as mark_e:
+                logger.error(f"could not mark execution {exc} ERROR after the enqueue failure: {mark_e}")
+            if isinstance(e, ResourceError):
+                raise
+            raise ResourceError("The message broker is unavailable; the message was not queued. Please retry.", 503)
+        finally:
+            # every path, including the raises above: an unclosed channel is a leaked
+            # socket for the life of the gunicorn worker.
+            if ch is not None:
+                ch.close()
         after_ch_close_timer = timeit.default_timer()
         logger.debug(f"Message added to actor inbox. id: {actor_id}.")
-        # make sure at least one worker is available
-        actor = Actor.from_db(actors_store[site()][dbid])
+        # make sure at least one worker is available. The message is already queued (confirmed above), so
+        # this is best-effort: an error answered here makes the client retry, and the message would run
+        # twice. A missed worker request only delays the execution: the autoscaler and the next message
+        # request one too.
         after_get_actor_db_timer = timeit.default_timer()
-        actor.ensure_one_worker()
+        try:
+            actor = Actor.from_db(actors_store[site()][dbid])
+            after_get_actor_db_timer = timeit.default_timer()
+            actor.ensure_one_worker()
+            logger.debug(f"ensure_one_worker() called. id: {actor_id}.")
+        except Exception as e:
+            logger.error(f"execution {exc} is queued, but ensure_one_worker failed for actor {dbid} "
+                         f"({type(e).__name__}): {e}")
         after_ensure_one_worker_timer = timeit.default_timer()
-        logger.debug(f"ensure_one_worker() called. id: {actor_id}.")
         if args.get('_abaco_Content_Type') == 'application/octet-stream':
             result = {'execution_id': exc, 'msg': 'binary - omitted'}
         else:
@@ -1922,13 +2055,40 @@ class MessagesResource(Resource):
         """Monitor for the termination of a synchronous message execution."""
         logger.debug("top of do_synch_message")
         dbid = g.db_id
-        ch = ExecutionResultsChannel(actor_id=dbid, execution_id=execution_id)
+        try:
+            ch = ExecutionResultsChannel(actor_id=dbid, execution_id=execution_id)
+        except Exception as e:
+            # The message is already queued, so answering an error here makes the client retry and run it
+            # twice. Without the results channel a binary result is lost, but completion, failure and the
+            # logs still come from the executions store.
+            logger.error(f"could not open the results channel for synchronous execution {execution_id}; "
+                         f"waiting on the executions store only. {type(e).__name__}: {e}")
+            ch = None
         result = None
         complete = False
-        check_results_channel = True
+        check_results_channel = ch is not None
         binary_result = False
         timeout = 0.1
+        # hard deadline: without it, an execution that never completes (e.g., its worker died)
+        # pins this gunicorn thread forever -- gthread's --timeout does not reap request threads.
+        deadline = time.time() + (conf.get('web_synch_message_timeout') or 90)
+        # the results-channel get() below waits `timeout` per pass, so the loop spins ~10x/s;
+        # the executions store only needs checking about twice a second.
+        mongo_poll_s = 0.5
+        next_mongo_check = 0
+        failed_exc = None
         while not complete:
+            if time.time() > deadline:
+                try:
+                    ch.close()
+                except Exception:
+                    pass
+                logger.error(f"do_synch_message hit deadline; execution_id: {execution_id}; dbid: {dbid}")
+                raise ResourceError("Timed out waiting for the synchronous execution to complete. "
+                                    "The execution may still be running; check its status and logs.", 504)
+            if not check_results_channel:
+                # the results channel is gone; don't hot-spin on the executions store
+                time.sleep(0.5)
             # check for a result on the results channel -
             if check_results_channel:
                 logger.debug("checking for result on the results channel...")
@@ -1948,11 +2108,19 @@ class MessagesResource(Resource):
                     logger.info(f"unexpected exception in check_results_channel thread: {e}")
                     check_results_channel = False
 
-            # check to see if execution has completed:
-            if not complete:
+            # check to see if execution has completed (or failed):
+            if not complete and time.time() >= next_mongo_check:
+                next_mongo_check = time.time() + mongo_poll_s
                 try:
-                    exc = Execution.from_db(executions_store[site()][f'{dbid}_{execution_id}'])
+                    exc_doc = executions_store[site()][f'{dbid}_{execution_id}']
+                    exc = Execution.from_db(exc_doc)
                     complete = exc.status == COMPLETE
+                    if exc.status == ERROR:
+                        # terminal: without this the request waited out the whole deadline
+                        # and answered 504 for an execution that had already failed. (The raw
+                        # doc, not the DAO: status_message is not an Execution PARAM.)
+                        failed_exc = exc_doc
+                        break
                 except Exception as e:
                     logger.info(f"got exception trying to check execution status: {e}")
             if complete:
@@ -1977,6 +2145,14 @@ class MessagesResource(Resource):
                         except KeyError:
                             logger.debug(f"did not find logs. execution: {execution_id}. actor: {dbid}.")
                             result = ""
+        if failed_exc is not None:
+            try:
+                ch.close()
+            except Exception:
+                pass
+            reason = failed_exc.get('status_message') or 'no further detail recorded'
+            logger.info(f"synchronous execution {execution_id} (actor {dbid}) ended in ERROR: {reason}")
+            raise ResourceError(f"The synchronous execution {execution_id} failed with status {ERROR}: {reason}", 500)
         response = make_response(result)
         if binary_result:
             response.headers['content-type'] = 'application/octet-stream'
@@ -1991,11 +2167,14 @@ class MessagesResource(Resource):
 class WorkersResource(Resource):
     def get(self, actor_id):
         logger.debug(f"top of GET /actors/{actor_id}/workers for tenant {g.request_tenant_id}.")
-        if len(request.args) > 1 or (len(request.args) == 1 and not 'x-nonce' in request.args):
+        if is_search_request(request.args):
             args_given = request.args
-            args_full = {'actor_id': f'{g.request_tenant_id}_{actor_id}'}
+            # g.db_id is the auth-resolved dbid; Search's parse_actor_id_filter_value leaves an
+            # already-prefixed id alone, so the prefix is applied exactly once.
+            args_full = {'actor_id': g.db_id}
             args_full.update(args_given)
-            result = Search(args_full, 'workers', g.request_tenant_id, g.request_username).search()
+            use_admin = admin_search_scope()
+            result = Search(args_full, 'workers', g.request_tenant_id, g.request_username, use_admin).search()
             return ok(result=result, msg="Workers search completed successfully.")
         else:
             dbid = g.db_id
@@ -2051,13 +2230,13 @@ class WorkersResource(Resource):
             logger.debug(f"There were only {current_number_workers} workers for actor: {actor_id} so we're adding more.")
             num_to_add = int(num) - len(workers)
             logger.info(f"adding {num_to_add} more workers for actor {actor_id}")
+            ch = CommandChannel(name=actor.queue)
             for idx in range(num_to_add):
                 # send num_to_add messages to add 1 worker so that messages are spread across multiple
                 # spawners.
                 worker_id = Worker.request_worker(tenant=g.request_tenant_id,
                                                   actor_id=dbid)
                 logger.info(f"New worker id: {worker_id[0]}")
-                ch = CommandChannel(name=actor.queue)
                 ch.put_cmd(actor_id=actor.db_id,
                            worker_id=worker_id,
                            image=actor.image,

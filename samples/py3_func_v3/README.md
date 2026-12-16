@@ -1,9 +1,18 @@
-<<<<<<< HEAD
 ## Image: abacosamples/py3_func_v3 ##
 
 This actor will execute an arbitrary Python3 function that is passed to it after serialization via the cloudpickle
-library. At the moment, it is important that the function is built in Python 3.7 (or is based on the py3_base_v3
-image) and serialized using cloudpickle.
+library.
+
+The function must be pickled on the same Python minor version as the image, ideally with the same cloudpickle
+version too. A function pickled on Python 3.12 does not load on Python 3.7 ("unsupported pickle protocol: 5"),
+and the reverse is not supported either. So pick the tag that matches the Python you pickle on:
+
+| Tag | Python | cloudpickle |
+|---|---|---|
+| `py3.12`, `26Q4.0-py3.12` | 3.12 | 3.1.3 |
+| `latest` (2021, not rebuilt) | 3.7 | 2.0.0 |
+
+The image builds on `abacosamples/py3_base_v3` with the same tag (`--build-arg BASE_TAG=...`).
 
 In time, we will build up tooling to automate the process below
 
@@ -28,8 +37,8 @@ Note: here, the `message` object has type bytes
 3. Make a request, passing the message as binary data, and make sure to set the Content-Type
 header as `application/octet-stream``:
     ```shell
-    >>> url = 'https://{}/actors/v2/{}/messages'.format(base_url, actor_id)
-    >>> headers = {'Authorization': 'Bearer {}'.format(access_token)}
+    >>> url = '{}/v3/actors/{}/messages'.format(base_url, actor_id)
+    >>> headers = {'X-Tapis-Token': access_token}
     >>> headers['Content-Type'] = 'application/octet-stream'
     >>> rsp = requests.post(url, headers=headers, data=message)
 
@@ -38,7 +47,7 @@ header as `application/octet-stream``:
 4. Capture the execution id returned from the response and retrieve the result:
     ```shell
     >>> ex_id = rsp.json().get('result').get('executionId')
-    >>> r_url = 'https://{}/actors/v2/{}/executions/{}/results'.format(base_url, actor_id, ex_id)
+    >>> r_url = '{}/v3/actors/{}/executions/{}/results'.format(base_url, actor_id, ex_id)
     >>> rsp = requests.get(r_url, headers=headers)
     >>> result = cloudpickle.loads(rsp.content)
     ```
@@ -55,8 +64,9 @@ from tapipy.actors import AbacoExecutor
 t = Tapis(base_url='https://dev.develop.tapis.io', username='...', password='...')
 ex = AbacoExecutor(tp=t)
 
-# by default, the AbacoExecutor uses the abacosamples/py3_func_v3. You can change this by passing
-# the "image" parameter or passing a recognized value for "context", such as "py3", "sd2e-jupyter", etc.
+# by default (tapipy >= 26.4.1) the AbacoExecutor uses the abacosamples/py3_func_v3 tag matching your
+# Python (py3_func_v3:py3.12 on 3.12; cloudpickle needs the same minor version on both sides). Pass
+# "image" to choose another, or a recognized "context" such as "py3" or "sd2e-jupyter".
 
 # define some function you want to call on the Abaco cloud
 def f(a, b):

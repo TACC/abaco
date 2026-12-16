@@ -86,7 +86,7 @@ def test_register_secret_config(headers):
         assert result['is_secret'] == True
     else:
         assert result['isSecret'] == True
-    assert result['name'] is not 'Another config'
+    assert result['name'] != 'Another config'
 
 def test_register_config_multiple_actors(headers):
     actor_id = get_actor_id(headers)
